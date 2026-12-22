@@ -65,7 +65,7 @@ find_hwmon_temp() {
         fi
       done
     fi
-    if [[ -r "$path/temp1_input" ]]; then
+    if [[ -z "$want_label" && -r "$path/temp1_input" ]]; then
       printf '%s' "$path/temp1_input"
       return 0
     fi
@@ -120,9 +120,11 @@ gpu_hotspot_path=""
 gpu_power_path=""
 gpu_fan_path=""
 has_nvidia_smi=0
-
+nv_model=""
 if command -v nvidia-smi >/dev/null 2>&1; then
-  has_nvidia_smi=1
+  nv_model=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)
+  nv_model=$(trim "$nv_model")
+  [[ -n "$nv_model" ]] && has_nvidia_smi=1
 fi
 
 for card_dir in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
@@ -201,20 +203,16 @@ done
 
 # On hybrid Intel/AMD iGPU + NVIDIA dGPU systems, sysfs may only expose an iGPU
 # temperature sensor while nvidia-smi provides full utilization, VRAM, and power.
-if [[ -z "$gpu_busy_path" && "$has_nvidia_smi" -eq 1 ]]; then
-  nv_model=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)
-  nv_model=$(trim "$nv_model")
-  if [[ -n "$nv_model" ]]; then
-    gpu_vendor="nvidia"
-    gpu_model="$nv_model"
-    gpu_busy_path=""
-    gpu_vram_used_path=""
-    gpu_vram_total_path=""
-    gpu_temp_path=""
-    gpu_hotspot_path=""
-    gpu_power_path=""
-    gpu_fan_path=""
-  fi
+if [[ -z "$gpu_busy_path" && "$has_nvidia_smi" -eq 1 && -n "$nv_model" ]]; then
+  gpu_vendor="nvidia"
+  gpu_model="$nv_model"
+  gpu_busy_path=""
+  gpu_vram_used_path=""
+  gpu_vram_total_path=""
+  gpu_temp_path=""
+  gpu_hotspot_path=""
+  gpu_power_path=""
+  gpu_fan_path=""
 fi
 
 has_btop=0

@@ -61,6 +61,8 @@ Panel {
   property bool probed: false
   property bool snapshotCopied: false
   property string copiedRowId: ""
+  property string signalErrorRowId: ""
+  property bool _returnPressed: false
   property double lastClosedAt: 0
 
   // --- Hardware discovery cache (populated once by probe.sh) ---------------
@@ -158,11 +160,13 @@ Panel {
     ? Model.clampPct((gpuVramUsedBytes * 100) / gpuVramTotalBytes) : -1
 
   readonly property bool isAlerting:
-    (cpuTemp >= alertTempC)
-    || (gpuTemp >= alertTempC)
-    || (cpuReady && cpuUsage >= 95)
-    || (memTotalBytes > 0 && memoryUsage >= 95)
-    || (psiMem.level === 2)
+    (root.opened || root.barActive) && (
+      (cpuTemp >= alertTempC)
+      || (gpuTemp >= alertTempC)
+      || (cpuReady && cpuUsage >= 95)
+      || (memTotalBytes > 0 && memoryUsage >= 95)
+      || (psiMem.level === 2)
+    )
 
   readonly property string barLabel: {
     if (barDisplay === "icon" || button.vertical) return ""
@@ -481,6 +485,8 @@ Panel {
         currProcSnap = null
         procCpuReady = false
         processes = []
+        procFilterOpen = false
+        procFilterText = ""
       }
       ensureProbed()
       sampleActiveView()
@@ -637,9 +643,14 @@ Panel {
 
   Process {
     id: signalProc
-    onExited: {
-      root.selectedProcId = ""
-      if (root.opened && root.activeTab === 1) procPrimeTimer.restart()
+    onExited: function(exitCode) {
+      if (exitCode !== 0 && root.selectedProcId !== "") {
+        root.signalErrorRowId = root.selectedProcId
+        signalErrorTimer.restart()
+      } else {
+        root.selectedProcId = ""
+        if (root.opened && root.activeTab === 1) procPrimeTimer.restart()
+      }
     }
   }
 
@@ -674,7 +685,7 @@ Panel {
 
   FileView {
     id: memFile
-    path: (root.opened || root.barDisplay === "cpu-mem") ? "/proc/meminfo" : ""
+    path: (root.opened || (root.barActive && root.barDisplay === "cpu-mem")) ? "/proc/meminfo" : ""
     watchChanges: false
     printErrors: false
     onLoaded: {
@@ -717,7 +728,7 @@ Panel {
 
   FileView {
     id: netFile
-    path: (root.opened || root.barDisplay === "net") ? "/proc/net/dev" : ""
+    path: (root.opened || (root.barActive && root.barDisplay === "net")) ? "/proc/net/dev" : ""
     watchChanges: false
     printErrors: false
     onLoaded: {
@@ -792,7 +803,7 @@ Panel {
 
   FileView {
     id: gpuBusyFile
-    path: (root.opened || root.barDisplay === "cpu-gpu") ? root.hw.gpuBusyPath : ""
+    path: (root.opened || (root.barActive && root.barDisplay === "cpu-gpu")) ? root.hw.gpuBusyPath : ""
     watchChanges: false
     printErrors: false
     onLoaded: {
@@ -902,6 +913,13 @@ Panel {
   }
 
   Timer {
+    id: signalErrorTimer
+    interval: 2500
+    repeat: false
+    onTriggered: root.signalErrorRowId = ""
+  }
+
+  Timer {
     id: panelTimer
     interval: root.refreshIntervalSec * 1000
     running: root.opened && !root.paused
@@ -974,7 +992,14 @@ Panel {
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.activeTab = (root.activeTab + (dx > 0 ? 1 : 2)) % 3
       }
-      onActivateRequested: root.paused = !root.paused
+      onReturnRequested: root._returnPressed = true
+      onActivateRequested: {
+        if (root._returnPressed) {
+          root._returnPressed = false
+          return
+        }
+        root.paused = !root.paused
+      }
       onTextKey: function(keyText) {
         const k = String(keyText || "").toLowerCase()
         if (k === "1") root.activeTab = 0
@@ -1503,6 +1528,7 @@ Panel {
 
               Sparkline {
                 id: gpuSpark
+                visible: root.gpuUsage >= 0 || root.gpuHistory.length >= 2
                 width: parent.width
                 height: Style.space(26)
                 history: root.gpuHistory
@@ -2309,10 +2335,12 @@ Panel {
                       anchors.left: parent.left
                       anchors.leftMargin: Style.space(8)
                       anchors.verticalCenter: parent.verticalCenter
-                      text: procRow.multiProc
-                        ? strings.t("processes.actionGroupCount").arg(Commons.I18n.formatNumber(procRow.modelData.count))
-                        : strings.t("processes.actionPid").arg(String(procRow.modelData.pid))
-                      color: root.dimFg
+                      text: root.signalErrorRowId === procRow.modelData.rowId
+                        ? strings.t("processes.actionDenied")
+                        : (procRow.multiProc
+                            ? strings.t("processes.actionGroupCount").arg(Commons.I18n.formatNumber(procRow.modelData.count))
+                            : strings.t("processes.actionPid").arg(String(procRow.modelData.pid)))
+                      color: root.signalErrorRowId === procRow.modelData.rowId ? root.urgentColor : root.dimFg
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
                     }
