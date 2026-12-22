@@ -1,17 +1,29 @@
 # System Pulse
 
-A lightweight, native Omarchy bar widget and keyboard-driven telemetry panel for live CPU, GPU, memory, network, storage, and top process monitoring.
+**Live system telemetry right in your Omarchy bar — fast, quiet, and theme-native.**
+
+System Pulse is a native Omarchy 4.6+ bar widget and keyboard-driven telemetry panel for live CPU, GPU, memory, network, storage, and top process monitoring. It adapts automatically to your active Omarchy theme, font, motion preferences, and language, with zero idle wakeups when closed in icon-only mode.
 
 ![System Pulse Preview](preview.png)
 
+## Screenshots
+
+| Overview (Sparklines & Hardware Telemetry) | Top Processes (Live Interval CPU Deltas) |
+| :---: | :---: |
+| ![Overview Tab](docs/overview.png) | ![Processes Tab](docs/processes.png) |
+
+| Storage & Hardware Summary | Status Bar Readout Modes & Thermal Alerts |
+| :---: | :---: |
+| ![Storage & Hardware Tab](docs/storage.png) | ![Bar Readout Modes](docs/bar-modes.png) |
+
 ## Highlights
 
-- **Low-Overhead Telemetry:** One-time hardware and sensor discovery (`probe.sh`), followed by in-process `FileView` reads of `/proc` and `/sys/class/hwmon` with zero idle wakeups when closed in icon-only mode.
-- **GPU-Accelerated Vector Sparklines:** Smooth `QtQuick.Shapes` (`CurveRenderer`) sparklines with hover scrubbing across CPU, GPU, RAM, and dual-series network RX/TX history.
-- **Accurate Live Process Sampling:** Computes true interval CPU deltas from `/proc/stat` and `/proc/<pid>/stat` (keyed by `pid:starttime` to guard against PID reuse), avoiding `ps`'s stale lifetime-average `%CPU`. Toggle between **Total** (0–100% of total CPU, aligned with Overview) and **Core** (per-core `top`/`htop` scale) anytime.
-- **Multi-Vendor GPU Support:** Automatic sysfs/hwmon detection for AMD and Intel GPUs (utilization, VRAM bar, edge & hotspot temperature, power draw, fan RPM), with automatic `nvidia-smi` support for NVIDIA and hybrid-GPU laptops.
-- **Live Bar Readouts & Thermal Alerts:** Right-click the bar icon to cycle between icon-only, CPU, CPU + RAM, and CPU + GPU bar readouts, with configurable thermal alert highlighting.
-- **Native Omarchy Integration:** Adapts live to Omarchy themes, typography, animations/reduced motion, RTL layouts, and translations (`i18n/en.json`), with full keyboard navigation and `btop` quick-launch.
+- **Low-Overhead Telemetry:** One-time hardware and sensor discovery (`probe.sh`), followed by in-process `FileView` reads of `/proc` and `/sys/class/hwmon`. When closed in icon-only mode, zero timers run and zero processes spawn.
+- **GPU-Accelerated Vector Sparklines:** Smooth `QtQuick.Shapes` (`CurveRenderer`) sparklines with hover scrubbing across CPU, GPU, RAM, and dual-series network RX/TX throughput.
+- **Accurate Live Process Sampling:** Computes true interval CPU deltas from `/proc/stat` and `/proc/<pid>/stat` (keyed by `pid:starttime` to guard against PID reuse), avoiding `ps`'s stale lifetime-average `%CPU`. Toggle anytime between **Total** (0–100% of total CPU, aligned with Overview) and **Core** (per-core `top`/`htop` scale).
+- **Multi-Vendor GPU Telemetry:** Automatic sysfs/hwmon detection for AMD and Intel GPUs (utilization, VRAM progress bar, edge & hotspot temperatures, power draw, fan RPM), with automatic `nvidia-smi` fallback for NVIDIA and hybrid-GPU laptops.
+- **Live Bar Readouts & Thermal Alerts:** Right-click the bar icon to cycle between `icon`, `cpu`, `cpu-mem`, and `cpu-gpu` bar readouts, with configurable thermal alert highlighting.
+- **Native Omarchy Experience:** Full keyboard navigation (`1`/`2`/`3`, `←`/`→`, `Space`, `R`, `C`, `M`, `P`, `B`, `Esc`, `Tab`), one-click `btop` launch, RTL layout support, markup-safe tooltips, and `i18n` translations.
 
 ## Installation
 
@@ -20,6 +32,8 @@ Install and enable directly from GitHub via the Omarchy plugin CLI:
 ```sh
 omarchy plugin add https://github.com/selessi-dev/system-pulse --enable
 ```
+
+Click the pulse icon in your bar to open the panel, or right-click it to cycle live bar readouts.
 
 ## Update & Removal
 
@@ -81,6 +95,18 @@ omarchy-shell selessi.system-pulse close
 omarchy-shell selessi.system-pulse cycleBarDisplay
 omarchy-shell selessi.system-pulse toggleProcessCpuMode
 ```
+
+## Architecture
+
+- `manifest.json`: Omarchy plugin manifest (`selessi.system-pulse`) and inline settings schema.
+- `Panel.qml`: Bar button (`BarIconButton`), lazy `KeyboardPanel`, `FileView` telemetry readers, and Overview / Processes / Storage tabs.
+- `Sparkline.qml`: GPU-accelerated `QtQuick.Shapes` (`CurveRenderer`) sparkline with hover scrubbing.
+- `PlainText.qml`: `Text.PlainText` wrapper preventing rich-text interpretation of untrusted system strings.
+- `Model.js`: Pure telemetry parsers, live `/proc` process delta calculation, unit formatters, and markup-safe tooltip sanitization.
+- `probe.sh`: One-time CPU, thermal hwmon, page size, and AMD/Intel/NVIDIA GPU sensor discovery.
+- `proc-sample.sh`: Single-invocation `awk` snapshot of `/proc/stat`, `/proc/meminfo`, and `/proc/<pid>/stat` (~8ms).
+- `i18n/en.json`: Localizable strings catalog loaded via `Commons.Translations`.
+- `tests/test_model.js`: Automated unit, UI-safety, i18n, and live telemetry smoke test suite.
 
 ## Local Development & Testing
 
