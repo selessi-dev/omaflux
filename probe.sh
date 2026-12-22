@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# One-time hardware & sysfs sensor discovery for System Pulse.
+# One-time hardware & sysfs sensor discovery for OmaFlux.
 # Runs once per session so live overview sampling uses in-process FileView reads.
 
 trim() {
@@ -219,6 +219,8 @@ fi
 
 has_btop=0
 command -v btop >/dev/null 2>&1 && has_btop=1
+has_wl_copy=0
+command -v wl-copy >/dev/null 2>&1 && has_wl_copy=1
 
 printf 'cpuModel\t%s\n' "$cpu_model"
 printf 'cpuThreads\t%s\n' "$cpu_threads"
@@ -235,3 +237,4 @@ printf 'gpuPowerPath\t%s\n' "$gpu_power_path"
 printf 'gpuFanPath\t%s\n' "$gpu_fan_path"
 printf 'hasNvidiaSmi\t%s\n' "$has_nvidia_smi"
 printf 'hasBtop\t%s\n' "$has_btop"
+printf 'hasWlCopy\t%s\n' "$has_wl_copy"

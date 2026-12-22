@@ -1,20 +1,20 @@
 {
   "schemaVersion": 1,
-  "id": "selessi.system-pulse",
-  "name": "System Pulse",
+  "id": "selessi.omaflux",
+  "name": "OmaFlux",
   "version": "1.0.0",
   "author": "selessi",
   "license": "MIT",
-  "description": "Low-overhead live CPU, GPU, memory, network, storage, and process monitor",
+  "description": "Live CPU, per-core heatstrip, GPU, memory, network, disk I/O, PSI pressure, and interactive process monitor for Omarchy",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "Panel.qml"
   },
   "barWidget": {
-    "displayName": "System Pulse",
-    "description": "Live CPU, GPU, memory, network, storage, and top process telemetry",
+    "displayName": "OmaFlux",
+    "description": "Live CPU, GPU, memory, network, disk I/O, PSI pressure, and interactive process telemetry",
     "category": "System",
-    "aliases": ["system-pulse", "monitor", "cpu", "gpu", "ram"],
+    "aliases": ["omaflux", "system-pulse", "monitor", "cpu", "gpu", "ram"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
@@ -22,14 +22,16 @@
       "barDisplay": "icon",
       "tempUnit": "C",
       "alertTempC": 85,
-      "processCpuMode": "total"
+      "processCpuMode": "total",
+      "processGroupByName": true,
+      "showPerCore": false
     },
     "schema": [
       {
         "key": "barDisplay",
         "type": "enum",
         "label": "Bar readout",
-        "options": ["icon", "cpu", "cpu-mem", "cpu-gpu"],
+        "options": ["icon", "cpu", "cpu-mem", "cpu-gpu", "cpu-temp", "net"],
         "defaultValue": "icon",
         "description": "What to display on the status bar. Right-click the bar icon to cycle."
       },
@@ -42,6 +44,20 @@
         "step": 1,
         "defaultValue": 2,
         "description": "How often metrics refresh while the panel is open."
+      },
+      {
+        "key": "showPerCore",
+        "type": "boolean",
+        "label": "Expand per-core CPU heatstrip",
+        "defaultValue": false,
+        "description": "Show live per-core utilization bars inside the CPU card by default (toggle anytime with E)."
+      },
+      {
+        "key": "processGroupByName",
+        "type": "boolean",
+        "label": "Group processes by app name",
+        "defaultValue": true,
+        "description": "Roll up multi-process apps (e.g. browsers, Electron) into a single row with combined CPU and RAM (toggle anytime with G)."
       },
       {
         "key": "processCpuMode",

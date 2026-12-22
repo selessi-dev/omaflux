@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
-# Fast, race-safe live /proc process snapshot for System Pulse.
+# Fast, race-safe live /proc process snapshot for OmaFlux.
 # Reads /proc/stat total CPU jiffies, /proc/meminfo MemTotal, and every
 # /proc/<pid>/stat in a single awk invocation (~6-10ms) so QML computes exact
 # live interval CPU deltas instead of ps's misleading lifetime-average %CPU.

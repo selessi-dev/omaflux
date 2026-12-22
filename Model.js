@@ -3,6 +3,7 @@
 var MAX_HISTORY = 36
 var MAX_DISKS = 10
 var MAX_PROCS = 8
+var MAX_CORES = 128
 
 function clamp(value, lo, hi) {
   var n = Number(value)
@@ -30,6 +31,11 @@ function safeTooltip(raw) {
     .replace(/>/g, ")")
 }
 
+function isSafeUserPid(pid) {
+  var n = Number(pid)
+  return isFinite(n) && Math.floor(n) === n && n >= 2 && n <= 4194304
+}
+
 function parseProbe(raw) {
   var out = {
     cpuModel: "",
@@ -46,7 +52,8 @@ function parseProbe(raw) {
     gpuPowerPath: "",
     gpuFanPath: "",
     hasNvidiaSmi: false,
-    hasBtop: false
+    hasBtop: false,
+    hasWlCopy: false
   }
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
@@ -62,9 +69,23 @@ function parseProbe(raw) {
       out.pageSize = (isFinite(ps) && ps >= 512 && ps <= 1048576) ? ps : 4096
     } else if (key === "hasNvidiaSmi") out.hasNvidiaSmi = val === "1"
     else if (key === "hasBtop") out.hasBtop = val === "1"
+    else if (key === "hasWlCopy") out.hasWlCopy = val === "1"
     else if (key in out) out[key] = cleanText(val, 160)
   }
   return out
+}
+
+function _parseCpuLine(parts) {
+  var user = Number(parts[1]) || 0
+  var nice = Number(parts[2]) || 0
+  var sys = Number(parts[3]) || 0
+  var idle = Number(parts[4]) || 0
+  var iowait = Number(parts[5]) || 0
+  var irq = Number(parts[6]) || 0
+  var softirq = Number(parts[7]) || 0
+  var steal = Number(parts[8]) || 0
+  var total = user + nice + sys + idle + iowait + irq + softirq + steal
+  return { total: total, idle: idle + iowait }
 }
 
 function parseCpuStat(raw, prevTotal, prevIdle) {
@@ -75,24 +96,83 @@ function parseCpuStat(raw, prevTotal, prevIdle) {
   var parts = first.split(/\s+/)
   if (parts.length < 5) return { valid: false, total: prevTotal, idle: prevIdle, percent: -1 }
 
-  var user = Number(parts[1]) || 0
-  var nice = Number(parts[2]) || 0
-  var sys = Number(parts[3]) || 0
-  var idle = Number(parts[4]) || 0
-  var iowait = Number(parts[5]) || 0
-  var irq = Number(parts[6]) || 0
-  var softirq = Number(parts[7]) || 0
-  var steal = Number(parts[8]) || 0
-
-  var total = user + nice + sys + idle + iowait + irq + softirq + steal
-  var idleAll = idle + iowait
+  var cur = _parseCpuLine(parts)
   var pct = -1
-  if (prevTotal > 0 && total > prevTotal) {
-    var dTotal = total - prevTotal
-    var dIdle = Math.max(0, idleAll - prevIdle)
+  if (prevTotal > 0 && cur.total > prevTotal) {
+    var dTotal = cur.total - prevTotal
+    var dIdle = Math.max(0, cur.idle - prevIdle)
     pct = clampPct(100 * (1 - dIdle / dTotal))
   }
-  return { valid: true, total: total, idle: idleAll, percent: pct }
+  return { valid: true, total: cur.total, idle: cur.idle, percent: pct }
+}
+
+// Parse per-core cpu0..cpuN deltas from the exact same /proc/stat buffer (zero extra I/O).
+function parseCpuCores(raw, prevCores) {
+  var lines = String(raw || "").split("\n")
+  var prev = Array.isArray(prevCores) ? prevCores : []
+  var nextState = []
+  var percents = []
+
+  for (var i = 1; i < lines.length && nextState.length < MAX_CORES; i++) {
+    var line = lines[i].trim()
+    if (!line) continue
+    if (!/^cpu\d+\s/.test(line)) {
+      if (line.indexOf("cpu") !== 0) break
+      continue
+    }
+    var parts = line.split(/\s+/)
+    if (parts.length < 5) continue
+    var idx = nextState.length
+    var cur = _parseCpuLine(parts)
+    nextState.push(cur)
+
+    var pct = 0
+    if (idx < prev.length && prev[idx] && cur.total > prev[idx].total) {
+      var dTotal = cur.total - prev[idx].total
+      var dIdle = Math.max(0, cur.idle - prev[idx].idle)
+      pct = clampPct(100 * (1 - dIdle / dTotal))
+    }
+    percents.push(pct)
+  }
+
+  return {
+    valid: nextState.length > 0,
+    state: nextState,
+    percents: percents
+  }
+}
+
+// Parse Linux PSI (/proc/pressure/{cpu,memory,io}) lines:
+//   some avg10=1.25 avg60=0.40 avg300=0.10 total=12345
+//   full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+function parsePsi(raw) {
+  var lines = String(raw || "").split("\n")
+  var some10 = 0
+  var full10 = 0
+  var valid = false
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim()
+    if (!line) continue
+    var m = line.match(/^(some|full)\s+avg10=([\d.]+)/)
+    if (!m) continue
+    valid = true
+    var val = Number(m[2])
+    if (!isFinite(val) || val < 0) val = 0
+    if (m[1] === "some") some10 = Math.round(val * 10) / 10
+    else if (m[1] === "full") full10 = Math.round(val * 10) / 10
+  }
+
+  var level = 0
+  if (some10 >= 20 || full10 >= 5) level = 2
+  else if (some10 >= 5 || full10 >= 2) level = 1
+
+  return {
+    valid: valid,
+    someAvg10: some10,
+    fullAvg10: full10,
+    level: level
+  }
 }
 
 function parseMemInfo(raw) {
@@ -231,6 +311,51 @@ function parseNetDev(raw, prevRx, prevTx, prevTs, nowTs) {
     txRate: txRate,
     hasRate: hasRate,
     iface: cleanText(bestIface || fallbackIface, 24),
+    ts: nowTs
+  }
+}
+
+function isWholePhysicalDisk(devName) {
+  return /^(nvme\d+n\d+|sd[a-z]+|vd[a-z]+|hd[a-z]+|xvd[a-z]+|mmcblk\d+)$/.test(devName)
+}
+
+// Parse /proc/diskstats for aggregate physical whole-disk read/write throughput (zero forks).
+function parseDiskStats(raw, prevReadSec, prevWriteSec, prevTs, nowTs) {
+  var lines = String(raw || "").split("\n")
+  var readSec = 0
+  var writeSec = 0
+  var found = false
+
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].trim()
+    if (!line) continue
+    var cols = line.split(/\s+/)
+    if (cols.length < 10) continue
+    var dev = cols[2]
+    if (!isWholePhysicalDisk(dev)) continue
+    found = true
+    readSec += Number(cols[5]) || 0
+    writeSec += Number(cols[9]) || 0
+  }
+
+  var dt = (prevTs > 0 && nowTs > prevTs) ? (nowTs - prevTs) / 1000.0 : 0
+  var readRate = 0
+  var writeRate = 0
+  var hasRate = false
+  if (found && dt >= 0.15 && prevReadSec >= 0 && prevWriteSec >= 0 && readSec >= prevReadSec && writeSec >= prevWriteSec) {
+    // Linux kernel diskstats sector size is always 512 bytes.
+    readRate = ((readSec - prevReadSec) * 512) / dt
+    writeRate = ((writeSec - prevWriteSec) * 512) / dt
+    hasRate = true
+  }
+
+  return {
+    valid: found,
+    readSectors: readSec,
+    writeSectors: writeSec,
+    readRate: readRate,
+    writeRate: writeRate,
+    hasRate: hasRate,
     ts: nowTs
   }
 }
@@ -375,11 +500,13 @@ function parseProcSnapshot(raw) {
 }
 
 // Compute live interval CPU % (using exact /proc/stat jiffies delta) and RSS memory %
-// from two consecutive proc-sample.sh snapshots.
+// from two consecutive proc-sample.sh snapshots, with optional app grouping and live filter.
 function computeProcessDeltas(prevSnap, currSnap, opts) {
   var options = opts || {}
   var sort = options.sort === "mem" ? "mem" : "cpu"
   var mode = options.mode === "per-core" ? "per-core" : "total"
+  var groupByName = !!options.groupByName
+  var query = cleanText(options.filter || "", 64).toLowerCase()
   var threads = Math.max(1, Number(options.cpuThreads) || 1)
   var pageSize = Math.max(512, Number(options.pageSize) || 4096)
   var limit = Math.max(1, Number(options.limit) || MAX_PROCS)
@@ -402,31 +529,92 @@ function computeProcessDeltas(prevSnap, currSnap, opts) {
     : Math.max(0, Number(options.fallbackMemTotalKb) || 0)
   var memTotalBytes = memTotalKb * 1024
 
-  var rows = []
+  var rawItems = []
   for (var i = 0; i < currSnap.list.length; i++) {
     var cur = currSnap.list[i]
     var prev = hasCpuDelta ? prevSnap.byKey[cur.key] : null
     var dProc = prev ? Math.max(0, cur.ticks - prev.ticks) : 0
-    var cpuTotalRaw = hasCpuDelta ? clamp((dProc / dTotal) * 100, 0, 100) : -1
-    var cpuCoreRaw = hasCpuDelta ? clamp(cpuTotalRaw * threads, 0, 100 * threads) : -1
-    var displayCpuRaw = hasCpuDelta ? (mode === "per-core" ? cpuCoreRaw : cpuTotalRaw) : -1
-
     var memBytes = cur.rssPages * pageSize
-    var memPctRaw = memTotalBytes > 0 ? clamp((memBytes * 100) / memTotalBytes, 0, 100) : 0
 
     // Skip zero-RSS kernel threads that did no CPU work during the interval.
     if (memBytes <= 0 && dProc <= 0) continue
 
-    rows.push({
+    if (query) {
+      var nameMatch = cur.name.toLowerCase().indexOf(query) >= 0
+      var pidMatch = String(cur.pid).indexOf(query) >= 0
+      if (!nameMatch && !pidMatch) continue
+    }
+
+    rawItems.push({
       pid: cur.pid,
       name: cur.name,
-      cpu: displayCpuRaw >= 0 ? Math.round(displayCpuRaw * 10) / 10 : -1,
-      cpuTotal: cpuTotalRaw >= 0 ? Math.round(cpuTotalRaw * 10) / 10 : -1,
-      cpuPerCore: cpuCoreRaw >= 0 ? Math.round(cpuCoreRaw * 10) / 10 : -1,
-      _cpuExact: cpuTotalRaw,
-      memBytes: memBytes,
-      memPercent: Math.round(memPctRaw * 10) / 10
+      dProc: dProc,
+      memBytes: memBytes
     })
+  }
+
+  var rows = []
+  if (groupByName) {
+    var groups = Object.create(null)
+    for (var g = 0; g < rawItems.length; g++) {
+      var it = rawItems[g]
+      var existing = groups[it.name]
+      if (!existing) {
+        existing = {
+          rowId: "grp:" + it.name,
+          pid: it.pid,
+          pids: [it.pid],
+          count: 1,
+          grouped: true,
+          name: it.name,
+          dProc: it.dProc,
+          memBytes: it.memBytes
+        }
+        groups[it.name] = existing
+        rows.push(existing)
+      } else {
+        existing.count += 1
+        existing.pids.push(it.pid)
+        existing.dProc += it.dProc
+        existing.memBytes += it.memBytes
+      }
+    }
+    for (var r = 0; r < rows.length; r++) {
+      var gr = rows[r]
+      var gCpuTotal = hasCpuDelta ? clamp((gr.dProc / dTotal) * 100, 0, 100) : -1
+      var gCpuCore = hasCpuDelta ? clamp(gCpuTotal * threads, 0, 100 * threads) : -1
+      var gDisplayCpu = hasCpuDelta ? (mode === "per-core" ? gCpuCore : gCpuTotal) : -1
+      var gMemPct = memTotalBytes > 0 ? clamp((gr.memBytes * 100) / memTotalBytes, 0, 100) : 0
+      gr.cpu = gDisplayCpu >= 0 ? Math.round(gDisplayCpu * 10) / 10 : -1
+      gr.cpuTotal = gCpuTotal >= 0 ? Math.round(gCpuTotal * 10) / 10 : -1
+      gr.cpuPerCore = gCpuCore >= 0 ? Math.round(gCpuCore * 10) / 10 : -1
+      gr._cpuExact = gCpuTotal
+      gr.memPercent = Math.round(gMemPct * 10) / 10
+      delete gr.dProc
+    }
+  } else {
+    for (var k = 0; k < rawItems.length; k++) {
+      var p = rawItems[k]
+      var cpuTotalRaw = hasCpuDelta ? clamp((p.dProc / dTotal) * 100, 0, 100) : -1
+      var cpuCoreRaw = hasCpuDelta ? clamp(cpuTotalRaw * threads, 0, 100 * threads) : -1
+      var displayCpuRaw = hasCpuDelta ? (mode === "per-core" ? cpuCoreRaw : cpuTotalRaw) : -1
+      var memPctRaw = memTotalBytes > 0 ? clamp((p.memBytes * 100) / memTotalBytes, 0, 100) : 0
+
+      rows.push({
+        rowId: "pid:" + p.pid,
+        pid: p.pid,
+        pids: [p.pid],
+        count: 1,
+        grouped: false,
+        name: p.name,
+        cpu: displayCpuRaw >= 0 ? Math.round(displayCpuRaw * 10) / 10 : -1,
+        cpuTotal: cpuTotalRaw >= 0 ? Math.round(cpuTotalRaw * 10) / 10 : -1,
+        cpuPerCore: cpuCoreRaw >= 0 ? Math.round(cpuCoreRaw * 10) / 10 : -1,
+        _cpuExact: cpuTotalRaw,
+        memBytes: p.memBytes,
+        memPercent: Math.round(memPctRaw * 10) / 10
+      })
+    }
   }
 
   rows.sort(function(a, b) {
@@ -487,6 +675,17 @@ function formatRate(bytesPerSec, formatNumber) {
   return fmt(Math.round(b), 0) + " B/s"
 }
 
+function formatCompactRate(bytesPerSec, formatNumber) {
+  var b = Number(bytesPerSec)
+  if (!isFinite(b) || b < 0) return "—"
+  var fmt = formatNumber || function(n, d) { return d > 0 ? n.toFixed(d) : String(Math.round(n)) }
+  var mib = 1024 * 1024
+  if (b >= mib * 10) return fmt(Math.round(b / mib), 0) + "M"
+  if (b >= mib) return fmt(b / mib, 1) + "M"
+  if (b >= 1024) return fmt(Math.round(b / 1024), 0) + "K"
+  return fmt(Math.round(b), 0) + "B"
+}
+
 function formatTemp(celsius, unit, formatNumber) {
   var c = Number(celsius)
   if (!isFinite(c) || c < 0) return "—"
@@ -514,4 +713,62 @@ function severityLevel(percent, tempC, alertTempC) {
   if (percent >= 90 || (tempC >= 0 && tempC >= alert)) return 2 // urgent
   if (percent >= 75 || (tempC >= 0 && tempC >= warnTemp)) return 1 // warning
   return 0 // normal
+}
+
+// Build a compact, paste-ready system telemetry snapshot for bug reports or AI chats.
+function formatTelemetrySnapshot(state) {
+  var s = state || {}
+  var lines = ["OmaFlux Telemetry Snapshot"]
+  var load = (Number(s.load1) || 0).toFixed(2) + " "
+    + (Number(s.load5) || 0).toFixed(2) + " "
+    + (Number(s.load15) || 0).toFixed(2)
+  lines.push("Load: " + load + (s.uptimeText ? "  |  Uptime: " + s.uptimeText : ""))
+
+  var cpuLine = "CPU: " + (s.cpuReady ? (s.cpuUsage + "%") : "—")
+  if (s.cpuTemp >= 0) cpuLine += " · " + formatTemp(s.cpuTemp, s.tempUnit)
+  if (s.cpuModel) cpuLine += " (" + cleanText(s.cpuModel, 64) + (s.cpuThreads > 0 ? ", " + s.cpuThreads + "T" : "") + ")"
+  if (s.psiCpu && s.psiCpu.level > 0) cpuLine += " [PSI " + s.psiCpu.someAvg10 + "%]"
+  lines.push(cpuLine)
+
+  if (s.hasGpu) {
+    var gpuLine = "GPU: " + (s.gpuUsage >= 0 ? (s.gpuUsage + "%") : "—")
+    if (s.gpuTemp >= 0) gpuLine += " · " + formatTemp(s.gpuTemp, s.tempUnit)
+    if (s.gpuVramTotalBytes > 0) gpuLine += " · VRAM " + formatBytes(s.gpuVramUsedBytes) + " / " + formatBytes(s.gpuVramTotalBytes)
+    if (s.gpuPowerW >= 0) gpuLine += " · " + s.gpuPowerW + " W"
+    if (s.gpuModel) gpuLine += " (" + cleanText(s.gpuModel, 64) + ")"
+    lines.push(gpuLine)
+  }
+
+  if (s.memTotalBytes > 0) {
+    var ramLine = "RAM: " + s.memoryUsage + "% (" + formatBytes(s.memUsedBytes) + " / " + formatBytes(s.memTotalBytes) + ")"
+    if (s.swapTotalBytes > 0) ramLine += " · Swap " + formatBytes(s.swapUsedBytes) + " / " + formatBytes(s.swapTotalBytes)
+    if (s.psiMem && s.psiMem.level > 0) ramLine += " [PSI " + s.psiMem.someAvg10 + "%]"
+    lines.push(ramLine)
+  }
+
+  if (s.netIface) {
+    lines.push("NET (" + cleanText(s.netIface, 24) + "): down " + formatRate(s.netRxRate) + " · up " + formatRate(s.netTxRate))
+  }
+
+  if (s.rootDisk) {
+    var dLine = "Disk (" + cleanText(s.rootDisk.mount, 32) + "): " + s.rootDisk.percent + "% ("
+      + formatBytes(s.rootDisk.usedBytes) + " / " + formatBytes(s.rootDisk.sizeBytes) + ", "
+      + formatBytes(s.rootDisk.availBytes) + " free)"
+    if (s.diskIoReady) dLine += " · I/O R " + formatRate(s.diskReadRate) + " / W " + formatRate(s.diskWriteRate)
+    if (s.psiIo && s.psiIo.level > 0) dLine += " [PSI " + s.psiIo.someAvg10 + "%]"
+    lines.push(dLine)
+  }
+
+  if (Array.isArray(s.processes) && s.processes.length > 0) {
+    lines.push("Top Processes:")
+    var cap = Math.min(5, s.processes.length)
+    for (var i = 0; i < cap; i++) {
+      var p = s.processes[i]
+      var tag = p.count > 1 ? (" (×" + p.count + ")") : (" (PID " + p.pid + ")")
+      var cpuTxt = p.cpuTotal >= 0 ? (p.cpuTotal.toFixed(1) + "% CPU") : "— CPU"
+      lines.push("  - " + cleanText(p.name, 28) + tag + ": " + cpuTxt + " · " + formatBytes(p.memBytes) + " (" + p.memPercent.toFixed(1) + "%)")
+    }
+  }
+
+  return lines.join("\n")
 }

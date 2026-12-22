@@ -9,8 +9,8 @@ import "Model.js" as Model
 
 Panel {
   id: root
-  moduleName: "selessi.system-pulse"
-  ipcTarget: "selessi.system-pulse"
+  moduleName: "selessi.omaflux"
+  ipcTarget: "selessi.omaflux"
   manageIpc: false
 
   Commons.Translations {
@@ -32,7 +32,7 @@ Panel {
   // --- Settings (from shell.json inline entry, with live local override) ---
   readonly property string barDisplay: {
     const v = String(setting("barDisplay", "icon"))
-    return (v === "cpu" || v === "cpu-mem" || v === "cpu-gpu") ? v : "icon"
+    return (v === "cpu" || v === "cpu-mem" || v === "cpu-gpu" || v === "cpu-temp" || v === "net") ? v : "icon"
   }
   readonly property int configuredIntervalSec: Math.max(1, Math.min(10, Number(setting("refreshIntervalSec", 2)) || 2))
   property int sessionIntervalSec: 0
@@ -40,6 +40,8 @@ Panel {
   readonly property string tempUnit: String(setting("tempUnit", "C")).toUpperCase() === "F" ? "F" : "C"
   readonly property int alertTempC: Math.max(60, Math.min(105, Number(setting("alertTempC", 85)) || 85))
   readonly property string processCpuMode: String(setting("processCpuMode", "total")) === "per-core" ? "per-core" : "total"
+  readonly property bool processGroupByName: Boolean(setting("processGroupByName", true))
+  readonly property bool showPerCore: Boolean(setting("showPerCore", false))
 
   readonly property bool barActive: barDisplay !== "icon"
     && !(root.bar && (root.bar.barHidden || root.bar.sessionLocked))
@@ -50,8 +52,15 @@ Panel {
   // --- Panel UI state ------------------------------------------------------
   property int activeTab: 0          // 0 = Overview, 1 = Processes, 2 = Storage
   property string procSort: "cpu"    // "cpu" | "mem"
+  property bool procFilterOpen: false
+  property string procFilterText: ""
+  property string selectedProcId: ""
+  property int confirmSignalPid: -1
+  property string confirmSignalKind: "" // "TERM" | "KILL"
   property bool paused: false
   property bool probed: false
+  property bool snapshotCopied: false
+  property string copiedRowId: ""
   property double lastClosedAt: 0
 
   // --- Hardware discovery cache (populated once by probe.sh) ---------------
@@ -70,7 +79,8 @@ Panel {
     gpuPowerPath: "",
     gpuFanPath: "",
     hasNvidiaSmi: false,
-    hasBtop: false
+    hasBtop: false,
+    hasWlCopy: false
   })
   readonly property bool hasGpu: hw.gpuVendor !== "none"
     && (hw.gpuBusyPath !== "" || hw.gpuTempPath !== "" || hw.hasNvidiaSmi)
@@ -82,6 +92,8 @@ Panel {
   property int cpuTemp: -1
   property double prevCpuTotal: 0
   property double prevCpuIdle: 0
+  property var prevCpuCores: []
+  property var cpuCores: []
 
   property int gpuUsage: -1
   property int gpuTemp: -1
@@ -113,6 +125,18 @@ Panel {
   property real netTxRate: 0
   property string netIface: ""
 
+  property double prevDiskReadSec: -1
+  property double prevDiskWriteSec: -1
+  property double prevDiskTs: 0
+  property real diskReadRate: 0
+  property real diskWriteRate: 0
+  property bool diskIoReady: false
+
+  // Linux PSI (Pressure Stall Information) — silent when healthy (level === 0)
+  property var psiCpu: ({ valid: false, someAvg10: 0, fullAvg10: 0, level: 0 })
+  property var psiMem: ({ valid: false, someAvg10: 0, fullAvg10: 0, level: 0 })
+  property var psiIo: ({ valid: false, someAvg10: 0, fullAvg10: 0, level: 0 })
+
   property var disks: []
   property var processes: []
   property bool procCpuReady: false
@@ -126,6 +150,8 @@ Panel {
   property var memoryHistory: []
   property var netRxHistory: []
   property var netTxHistory: []
+  property var diskReadHistory: []
+  property var diskWriteHistory: []
 
   readonly property var rootDisk: disks.length > 0 ? disks[0] : null
   readonly property int gpuVramPercent: (gpuVramUsedBytes >= 0 && gpuVramTotalBytes > 0)
@@ -136,6 +162,7 @@ Panel {
     || (gpuTemp >= alertTempC)
     || (cpuReady && cpuUsage >= 95)
     || (memTotalBytes > 0 && memoryUsage >= 95)
+    || (psiMem.level === 2)
 
   readonly property string barLabel: {
     if (barDisplay === "icon" || button.vertical) return ""
@@ -148,6 +175,15 @@ Panel {
     if (barDisplay === "cpu-gpu") {
       const gpuStr = gpuUsage >= 0 ? Commons.I18n.formatNumber(gpuUsage) + "%" : "—"
       return strings.t("bar.cpuGpu").arg(cpuStr).arg(gpuStr)
+    }
+    if (barDisplay === "cpu-temp") {
+      const tempStr = cpuTemp >= 0 ? Model.formatTemp(cpuTemp, tempUnit, Commons.I18n.formatNumber) : "—"
+      return strings.t("bar.cpuTemp").arg(cpuStr).arg(tempStr)
+    }
+    if (barDisplay === "net") {
+      return strings.t("bar.net")
+        .arg(Model.formatCompactRate(netRxRate, Commons.I18n.formatNumber))
+        .arg(Model.formatCompactRate(netTxRate, Commons.I18n.formatNumber))
     }
     return ""
   }
@@ -180,6 +216,12 @@ Panel {
     return fg
   }
 
+  function psiColor(level) {
+    if (level >= 2) return urgentColor
+    if (level === 1) return warnColor
+    return dimFg
+  }
+
   function persistSetting(patch) {
     root.settings = Object.assign({}, root.settings, patch)
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
@@ -188,13 +230,17 @@ Panel {
   }
 
   function cycleBarDisplay() {
-    const modes = hasGpu ? ["icon", "cpu", "cpu-mem", "cpu-gpu"] : ["icon", "cpu", "cpu-mem"]
+    const modes = ["icon", "cpu", "cpu-mem"]
+    if (hasGpu) modes.push("cpu-gpu")
+    if (hw.cpuTempPath !== "") modes.push("cpu-temp")
+    modes.push("net")
     const idx = modes.indexOf(barDisplay)
     const next = modes[(idx + 1) % modes.length]
     persistSetting({ barDisplay: next })
     if (next !== "icon") {
       ensureProbed()
       sampleBarMetrics()
+      if ((next === "net" && prevNetTs <= 0) || prevCpuTotal <= 0) primeTimer.restart()
     }
   }
 
@@ -209,6 +255,106 @@ Panel {
   function toggleProcessCpuMode() {
     const next = processCpuMode === "per-core" ? "total" : "per-core"
     persistSetting({ processCpuMode: next })
+    recomputeProcesses()
+  }
+
+  function toggleProcessGrouping() {
+    selectedProcId = ""
+    clearSignalConfirm()
+    persistSetting({ processGroupByName: !processGroupByName })
+    recomputeProcesses()
+  }
+
+  function togglePerCore() {
+    persistSetting({ showPerCore: !showPerCore })
+  }
+
+  function clearSignalConfirm() {
+    confirmSignalPid = -1
+    confirmSignalKind = ""
+    signalConfirmTimer.stop()
+  }
+
+  function armSignalConfirm(pid, kind) {
+    if (!Model.isSafeUserPid(pid)) return
+    if (confirmSignalPid === pid && confirmSignalKind === kind) {
+      executeProcessSignal(pid, kind)
+      clearSignalConfirm()
+      return
+    }
+    confirmSignalPid = pid
+    confirmSignalKind = kind
+    signalConfirmTimer.restart()
+  }
+
+  function executeProcessSignal(pid, kind) {
+    if (!Model.isSafeUserPid(pid)) return
+    const sig = kind === "KILL" ? "-KILL" : "-TERM"
+    if (signalProc.running) return
+    signalProc.command = ["kill", sig, String(pid)]
+    signalProc.running = true
+  }
+
+  function copyTextToClipboard(text, rowId) {
+    if (!hw.hasWlCopy || !text) return
+    if (clipProc.running) clipProc.running = false
+    clipProc.command = ["wl-copy", "--", String(text)]
+    clipProc.running = true
+    if (rowId) {
+      copiedRowId = rowId
+      rowCopiedTimer.restart()
+    } else {
+      snapshotCopied = true
+      copiedTimer.restart()
+    }
+  }
+
+  function copySnapshot() {
+    if (!hw.hasWlCopy) return
+    const snap = Model.formatTelemetrySnapshot({
+      load1: load1,
+      load5: load5,
+      load15: load15,
+      uptimeText: Model.formatUptime(uptimeSec, strings.t, Commons.I18n.formatNumber),
+      cpuReady: cpuReady,
+      cpuUsage: cpuUsage,
+      cpuTemp: cpuTemp,
+      cpuModel: hw.cpuModel,
+      cpuThreads: hw.cpuThreads,
+      tempUnit: tempUnit,
+      hasGpu: hasGpu,
+      gpuUsage: gpuUsage,
+      gpuTemp: gpuTemp,
+      gpuVramUsedBytes: gpuVramUsedBytes,
+      gpuVramTotalBytes: gpuVramTotalBytes,
+      gpuPowerW: gpuPowerW,
+      gpuModel: hw.gpuModel,
+      memTotalBytes: memTotalBytes,
+      memUsedBytes: memUsedBytes,
+      memoryUsage: memoryUsage,
+      swapTotalBytes: swapTotalBytes,
+      swapUsedBytes: swapUsedBytes,
+      netIface: netIface,
+      netRxRate: netRxRate,
+      netTxRate: netTxRate,
+      rootDisk: rootDisk,
+      diskIoReady: diskIoReady,
+      diskReadRate: diskReadRate,
+      diskWriteRate: diskWriteRate,
+      psiCpu: psiCpu,
+      psiMem: psiMem,
+      psiIo: psiIo,
+      processes: processes
+    })
+    copyTextToClipboard(snap, "")
+  }
+
+  function inspectGroupPids(appName) {
+    selectedProcId = ""
+    clearSignalConfirm()
+    persistSetting({ processGroupByName: false })
+    procFilterOpen = true
+    procFilterText = appName
     recomputeProcesses()
   }
 
@@ -232,6 +378,8 @@ Panel {
     const res = Model.computeProcessDeltas(prevProcSnap, currProcSnap, {
       sort: procSort,
       mode: processCpuMode,
+      groupByName: processGroupByName,
+      filter: procFilterText,
       cpuThreads: hw.cpuThreads,
       pageSize: hw.pageSize,
       fallbackMemTotalKb: memTotalKb,
@@ -247,8 +395,9 @@ Panel {
   }
 
   function sampleBarMetrics() {
-    statFile.reload()
+    if (barDisplay !== "net") statFile.reload()
     if (barDisplay === "cpu-mem") memFile.reload()
+    if (barDisplay === "net") netFile.reload()
     if (barDisplay === "cpu-gpu") {
       if (hw.gpuBusyPath !== "") gpuBusyFile.reload()
       else if (useNvidiaSmi && !nvidiaProc.running) nvidiaProc.running = true
@@ -263,6 +412,9 @@ Panel {
     loadFile.reload()
     uptimeFile.reload()
     netFile.reload()
+    psiCpuFile.reload()
+    psiMemFile.reload()
+    psiIoFile.reload()
     if (hw.cpuTempPath !== "") cpuTempFile.reload()
     if (hw.gpuBusyPath !== "") gpuBusyFile.reload()
     if (hw.gpuVramUsedPath !== "") gpuVramUsedFile.reload()
@@ -295,6 +447,8 @@ Panel {
       loadFile.reload()
       uptimeFile.reload()
       memFile.reload()
+      diskStatsFile.reload()
+      psiIoFile.reload()
     }
   }
 
@@ -308,16 +462,21 @@ Panel {
   onOpenedChanged: {
     if (opened) {
       const now = Date.now()
-      // Drop stale graphs and process baselines after >15s closed so old
-      // samples never splice into fresh telemetry.
+      // Drop stale graphs and baselines after >15s closed so old samples
+      // never splice into fresh telemetry.
       if (lastClosedAt > 0 && (now - lastClosedAt) > 15000) {
         cpuHistory = []
         gpuHistory = []
         memoryHistory = []
         netRxHistory = []
         netTxHistory = []
+        diskReadHistory = []
+        diskWriteHistory = []
         prevCpuTotal = 0
+        prevCpuCores = []
         prevNetTs = 0
+        prevDiskTs = 0
+        diskIoReady = false
         prevProcSnap = null
         currProcSnap = null
         procCpuReady = false
@@ -326,16 +485,19 @@ Panel {
       ensureProbed()
       sampleActiveView()
       refreshDisks()
-      // Fast 220ms follow-up in-process read so CPU % and Net rate appear immediately.
-      if (prevCpuTotal <= 0 || prevNetTs <= 0) primeTimer.restart()
+      // Fast 220ms follow-up in-process read so CPU %, Net rate, and Disk I/O appear immediately.
+      if (prevCpuTotal <= 0 || prevNetTs <= 0 || (activeTab === 2 && prevDiskTs <= 0)) primeTimer.restart()
     } else {
       lastClosedAt = Date.now()
+      selectedProcId = ""
+      clearSignalConfirm()
       primeTimer.stop()
       procPrimeTimer.stop()
     }
   }
 
   onActiveTabChanged: {
+    clearSignalConfirm()
     if (!opened) return
     if (activeTab === 1) {
       const stale = lastProcSnapTs <= 0 || (Date.now() - lastProcSnapTs) > 10000
@@ -346,8 +508,11 @@ Panel {
         if (procSort === "cpu") processes = []
       }
       refreshProcesses()
-    } else if (activeTab === 2 && disks.length === 0) {
-      refreshDisks()
+    } else if (activeTab === 2) {
+      diskStatsFile.reload()
+      psiIoFile.reload()
+      if (prevDiskTs <= 0) primeTimer.restart()
+      if (disks.length === 0) refreshDisks()
     }
   }
 
@@ -355,7 +520,7 @@ Panel {
     if (barActive) {
       ensureProbed()
       sampleBarMetrics()
-      if (prevCpuTotal <= 0) primeTimer.restart()
+      if (prevCpuTotal <= 0 || (barDisplay === "net" && prevNetTs <= 0)) primeTimer.restart()
     }
   }
 
@@ -372,7 +537,7 @@ Panel {
 
   // --- Deduplicated ShellIpc (zero multi-monitor warnings) -----------------
   Commons.ShellIpc {
-    target: "selessi.system-pulse"
+    target: "selessi.omaflux"
     function open(): void { root.open() }
     function close(): void { root.close() }
     function show(): void { root.open() }
@@ -380,9 +545,12 @@ Panel {
     function toggle(): void { root.toggle() }
     function cycleBarDisplay(): void { root.cycleBarDisplay() }
     function toggleProcessCpuMode(): void { root.toggleProcessCpuMode() }
+    function toggleProcessGrouping(): void { root.toggleProcessGrouping() }
+    function togglePerCore(): void { root.togglePerCore() }
+    function copySnapshot(): void { root.copySnapshot() }
   }
 
-  // --- One-time hardware probe + infrequent disk/process helpers -----------
+  // --- Subprocess helpers (probe, df, fast /proc snapshot, wl-copy, kill) --
   Process {
     id: probeProc
     command: ["bash", root.probePath]
@@ -463,16 +631,29 @@ Panel {
     }
   }
 
+  Process {
+    id: clipProc
+  }
+
+  Process {
+    id: signalProc
+    onExited: {
+      root.selectedProcId = ""
+      if (root.opened && root.activeTab === 1) procPrimeTimer.restart()
+    }
+  }
+
   // --- Zero-fork native FileView kernel telemetry readers ------------------
   // Paths stay empty while closed + icon-only (0 startup reads, 0 idle I/O),
   // then activate on demand and reload asynchronously off the UI thread.
   FileView {
     id: statFile
-    path: (root.opened || root.barActive) ? "/proc/stat" : ""
+    path: (root.opened || (root.barActive && root.barDisplay !== "net")) ? "/proc/stat" : ""
     watchChanges: false
     printErrors: false
     onLoaded: {
-      const r = Model.parseCpuStat(text(), root.prevCpuTotal, root.prevCpuIdle)
+      const raw = text()
+      const r = Model.parseCpuStat(raw, root.prevCpuTotal, root.prevCpuIdle)
       if (!r.valid) return
       root.prevCpuTotal = r.total
       root.prevCpuIdle = r.idle
@@ -480,6 +661,13 @@ Panel {
         root.cpuUsage = r.percent
         root.cpuReady = true
         if (root.opened) root.cpuHistory = Model.appendHistory(root.cpuHistory, r.percent)
+      }
+      if (root.opened) {
+        const c = Model.parseCpuCores(raw, root.prevCpuCores)
+        if (c.valid) {
+          root.prevCpuCores = c.state
+          root.cpuCores = c.percents
+        }
       }
     }
   }
@@ -529,7 +717,7 @@ Panel {
 
   FileView {
     id: netFile
-    path: root.opened ? "/proc/net/dev" : ""
+    path: (root.opened || root.barDisplay === "net") ? "/proc/net/dev" : ""
     watchChanges: false
     printErrors: false
     onLoaded: {
@@ -547,6 +735,51 @@ Panel {
         }
       }
     }
+  }
+
+  FileView {
+    id: diskStatsFile
+    path: (root.opened && root.activeTab === 2) ? "/proc/diskstats" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: {
+      const d = Model.parseDiskStats(text(), root.prevDiskReadSec, root.prevDiskWriteSec, root.prevDiskTs, Date.now())
+      if (!d.valid) return
+      root.prevDiskReadSec = d.readSectors
+      root.prevDiskWriteSec = d.writeSectors
+      root.prevDiskTs = d.ts
+      if (d.hasRate) {
+        root.diskReadRate = d.readRate
+        root.diskWriteRate = d.writeRate
+        root.diskIoReady = true
+        root.diskReadHistory = Model.appendHistory(root.diskReadHistory, d.readRate)
+        root.diskWriteHistory = Model.appendHistory(root.diskWriteHistory, d.writeRate)
+      }
+    }
+  }
+
+  FileView {
+    id: psiCpuFile
+    path: root.opened ? "/proc/pressure/cpu" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.psiCpu = Model.parsePsi(text())
+  }
+
+  FileView {
+    id: psiMemFile
+    path: root.opened ? "/proc/pressure/memory" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.psiMem = Model.parsePsi(text())
+  }
+
+  FileView {
+    id: psiIoFile
+    path: root.opened ? "/proc/pressure/io" : ""
+    watchChanges: false
+    printErrors: false
+    onLoaded: root.psiIo = Model.parsePsi(text())
   }
 
   FileView {
@@ -648,6 +881,27 @@ Panel {
   }
 
   Timer {
+    id: copiedTimer
+    interval: 1500
+    repeat: false
+    onTriggered: root.snapshotCopied = false
+  }
+
+  Timer {
+    id: rowCopiedTimer
+    interval: 1400
+    repeat: false
+    onTriggered: root.copiedRowId = ""
+  }
+
+  Timer {
+    id: signalConfirmTimer
+    interval: 4000
+    repeat: false
+    onTriggered: root.clearSignalConfirm()
+  }
+
+  Timer {
     id: panelTimer
     interval: root.refreshIntervalSec * 1000
     running: root.opened && !root.paused
@@ -702,8 +956,20 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       implicitHeight: mainColumn.implicitHeight
+      blocked: procFilterInput.activeFocus
 
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.activeTab === 1 && (root.procFilterOpen || root.procFilterText !== "")) {
+          root.procFilterText = ""
+          root.procFilterOpen = false
+          root.recomputeProcesses()
+        } else if (root.selectedProcId !== "") {
+          root.selectedProcId = ""
+          root.clearSignalConfirm()
+        } else {
+          root.close()
+        }
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
         if (dx !== 0) root.activeTab = (root.activeTab + (dx > 0 ? 1 : 2)) % 3
@@ -715,8 +981,13 @@ Panel {
         else if (k === "2") root.activeTab = 1
         else if (k === "3") root.activeTab = 2
         else if (k === "r") root.manualRefresh()
+        else if (k === "y" && root.hw.hasWlCopy) root.copySnapshot()
         else if (k === "b" && root.hw.hasBtop) root.launchBtop()
-        else if (k === "c" && root.activeTab === 1) {
+        else if (k === "e" && root.activeTab === 0) root.togglePerCore()
+        else if (k === "/" && root.activeTab === 1) {
+          root.procFilterOpen = true
+          Qt.callLater(function() { procFilterInput.forceActiveFocus() })
+        } else if (k === "c" && root.activeTab === 1) {
           root.procSort = "cpu"
           root.recomputeProcesses()
           if (!root.procCpuReady) root.refreshProcesses()
@@ -725,6 +996,8 @@ Panel {
           root.recomputeProcesses()
         } else if (k === "p" && root.activeTab === 1) {
           root.toggleProcessCpuMode()
+        } else if (k === "g" && root.activeTab === 1) {
+          root.toggleProcessGrouping()
         }
       }
 
@@ -833,6 +1106,15 @@ Panel {
             }
 
             PanelActionButton {
+              visible: root.hw.hasWlCopy
+              iconText: root.snapshotCopied ? "󰄬" : "󰆏"
+              tooltipText: root.snapshotCopied ? strings.t("action.copied") : strings.t("action.copy")
+              foreground: root.snapshotCopied ? root.accentColor : root.fg
+              fontFamily: root.monoFont
+              onClicked: root.copySnapshot()
+            }
+
+            PanelActionButton {
               iconText: root.paused ? "󰐊" : "󰏤"
               tooltipText: root.paused ? strings.t("action.resume") : strings.t("action.pause")
               foreground: root.paused ? root.warnColor : root.fg
@@ -915,25 +1197,221 @@ Panel {
           width: parent.width
           spacing: Style.space(8)
 
-          // --- CPU Card ---
-          TelemetryCard {
-            iconGlyph: "󰻠"
-            title: strings.t("metric.cpu")
-            subtitle: root.hw.cpuThreads > 0
-              ? strings.t("cpu.threadsLoad")
-                  .arg(Commons.I18n.formatNumber(root.hw.cpuThreads))
-                  .arg(Commons.I18n.formatNumber(root.load1, 2))
-                  .arg(Commons.I18n.formatNumber(root.load5, 2))
-                  .arg(Commons.I18n.formatNumber(root.load15, 2))
-              : ""
-            valueText: root.cpuReady ? Commons.I18n.formatNumber(root.cpuUsage) + "%" : "—"
-            badgeText: root.cpuTemp >= 0 ? Model.formatTemp(root.cpuTemp, root.tempUnit, Commons.I18n.formatNumber) : ""
-            badgeColor: root.severityText(0, root.cpuTemp)
-            valueColor: root.severityText(root.cpuUsage, root.cpuTemp)
-            sparkColor: root.severityStroke(root.cpuUsage, root.cpuTemp)
-            history: root.cpuHistory
-            clickable: true
-            onClicked: root.openProcessesSorted("cpu")
+          // --- CPU Card (with expandable per-core heatstrip + silent PSI badge) ---
+          Rectangle {
+            width: parent.width
+            implicitHeight: cpuCol.implicitHeight + Style.space(16)
+            radius: Style.cornerRadius
+            color: cpuCardMouse.containsMouse ? root.hoverBg : root.subtleBg
+            border.width: 1
+            border.color: root.cardBorder
+
+            Behavior on color { ColorAnimation { duration: Style.duration(80) } }
+
+            MouseArea {
+              id: cpuCardMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.openProcessesSorted("cpu")
+            }
+
+            Column {
+              id: cpuCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Style.space(8)
+              spacing: Style.space(6)
+
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(cpuLeftRow.implicitHeight, cpuRightRow.implicitHeight)
+
+                Row {
+                  id: cpuLeftRow
+                  anchors.left: parent.left
+                  anchors.right: cpuRightRow.left
+                  anchors.rightMargin: Style.space(6)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  PlainText {
+                    text: "󰻠"
+                    color: root.severityStroke(root.cpuUsage, root.cpuTemp)
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.body
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  PlainText {
+                    text: strings.t("metric.cpu")
+                    color: root.fg
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    font.letterSpacing: 0.9
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  // Clickable thread count pill -> toggles per-core heatstrip (E)
+                  Rectangle {
+                    id: coreChip
+                    visible: root.hw.cpuThreads > 0
+                    width: coreChipLbl.implicitWidth + Style.space(8)
+                    height: Style.space(16)
+                    radius: Math.max(2, Style.cornerRadius - 1)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.showPerCore
+                      ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.20)
+                      : (coreChipMouse.containsMouse ? root.hoverBg : "transparent")
+                    border.width: 1
+                    border.color: root.showPerCore
+                      ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
+                      : root.cardBorder
+
+                    PlainText {
+                      id: coreChipLbl
+                      anchors.centerIn: parent
+                      text: strings.t("cpu.threadsChip").arg(Commons.I18n.formatNumber(root.hw.cpuThreads))
+                      color: root.showPerCore ? root.fg : root.dimFg
+                      font.family: root.monoFont
+                      font.pixelSize: Style.font.caption
+                      font.bold: root.showPerCore
+                    }
+
+                    MouseArea {
+                      id: coreChipMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: root.togglePerCore()
+                    }
+
+                    PanelToolTip {
+                      visible: coreChipMouse.containsMouse
+                      text: strings.t("cpu.threadsChipTip")
+                      fontFamily: root.monoFont
+                    }
+                  }
+
+                  PlainText {
+                    visible: root.psiCpu.level === 0
+                    text: Commons.I18n.formatNumber(root.load1, 2) + " "
+                      + Commons.I18n.formatNumber(root.load5, 2) + " "
+                      + Commons.I18n.formatNumber(root.load15, 2)
+                    color: root.dimFg
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  PsiBadge {
+                    visible: root.psiCpu.level > 0
+                    psi: root.psiCpu
+                    resourceLabel: strings.t("metric.cpu")
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                Row {
+                  id: cpuRightRow
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(6)
+
+                  PlainText {
+                    text: cpuSpark.hovering
+                      ? Commons.I18n.formatNumber(Math.round(cpuSpark.hoveredValue)) + "%"
+                      : (root.cpuReady ? Commons.I18n.formatNumber(root.cpuUsage) + "%" : "—")
+                    color: cpuSpark.hovering ? root.accentColor : root.severityText(root.cpuUsage, root.cpuTemp)
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.subtitle
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  PlainText {
+                    visible: root.cpuTemp >= 0
+                    text: Model.formatTemp(root.cpuTemp, root.tempUnit, Commons.I18n.formatNumber)
+                    color: root.severityText(0, root.cpuTemp)
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+              }
+
+              Sparkline {
+                id: cpuSpark
+                width: parent.width
+                height: Style.space(26)
+                history: root.cpuHistory
+                lineColor: root.severityStroke(root.cpuUsage, root.cpuTemp)
+                guideColor: root.fg
+              }
+
+              // Expandable Per-Core CPU Heatstrip (0 extra I/O — parsed from /proc/stat)
+              Item {
+                visible: root.showPerCore && root.cpuCores.length > 0
+                width: parent.width
+                height: Style.space(20)
+
+                Row {
+                  id: coreStrip
+                  anchors.fill: parent
+                  spacing: root.cpuCores.length > 24 ? 1 : 2
+
+                  Repeater {
+                    model: root.cpuCores
+
+                    delegate: Item {
+                      id: coreBar
+                      required property int index
+                      required property var modelData
+                      readonly property int pct: Math.max(0, Math.min(100, Number(modelData) || 0))
+
+                      width: Math.max(2, (coreStrip.width - coreStrip.spacing * Math.max(0, root.cpuCores.length - 1)) / Math.max(1, root.cpuCores.length))
+                      height: parent.height
+
+                      Rectangle {
+                        anchors.fill: parent
+                        radius: 1.5
+                        color: Qt.rgba(root.fg.r, root.fg.g, root.fg.b, 0.10)
+
+                        Rectangle {
+                          anchors.left: parent.left
+                          anchors.right: parent.right
+                          anchors.bottom: parent.bottom
+                          radius: parent.radius
+                          height: coreBar.pct > 0 ? Math.max(2, Math.round(parent.height * coreBar.pct / 100)) : 0
+                          color: root.severityStroke(coreBar.pct, -1)
+
+                          Behavior on height { NumberAnimation { duration: Style.duration(180); easing.type: Easing.OutCubic } }
+                        }
+                      }
+
+                      MouseArea {
+                        id: coreHover
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.NoButton
+                      }
+
+                      PanelToolTip {
+                        visible: coreHover.containsMouse
+                        text: strings.t("cpu.coreTooltip")
+                          .arg(Commons.I18n.formatNumber(coreBar.index))
+                          .arg(Commons.I18n.formatNumber(coreBar.pct))
+                        fontFamily: root.monoFont
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
 
           // --- GPU Card (with VRAM bar + Power/Fan telemetry) ---
@@ -1099,7 +1577,7 @@ Panel {
             }
           }
 
-          // --- Memory Card ---
+          // --- Memory Card (with silent-when-healthy PSI memory stall pill) ---
           TelemetryCard {
             iconGlyph: "󰍛"
             title: strings.t("metric.ram")
@@ -1116,10 +1594,12 @@ Panel {
               return strings.t("ram.detail").arg(usedStr).arg(totalStr)
             }
             valueText: root.memTotalBytes > 0 ? Commons.I18n.formatNumber(root.memoryUsage) + "%" : "—"
-            badgeText: ""
-            badgeColor: root.dimFg
+            badgeText: root.psiMem.level > 0
+              ? strings.t("psi.stall").arg(Commons.I18n.formatNumber(root.psiMem.someAvg10, 0))
+              : ""
+            badgeColor: root.psiColor(root.psiMem.level)
             valueColor: root.severityText(root.memoryUsage, -1)
-            sparkColor: root.severityStroke(root.memoryUsage, -1)
+            sparkColor: root.psiMem.level >= 2 ? root.urgentColor : root.severityStroke(root.memoryUsage, -1)
             history: root.memoryHistory
             clickable: true
             onClicked: root.openProcessesSorted("mem")
@@ -1222,14 +1702,16 @@ Panel {
               }
             }
 
-            // Root disk quick card (click opens Storage tab)
+            // Root disk quick card (click opens Storage tab; shows PSI I/O stall if active)
             Rectangle {
               width: (parent.width - parent.spacing) * 0.44
               implicitHeight: Style.space(64)
               radius: Style.cornerRadius
               color: diskQuickMouse.containsMouse ? root.hoverBg : root.subtleBg
               border.width: 1
-              border.color: root.cardBorder
+              border.color: root.psiIo.level > 0
+                ? Qt.rgba(root.psiColor(root.psiIo.level).r, root.psiColor(root.psiIo.level).g, root.psiColor(root.psiIo.level).b, 0.5)
+                : root.cardBorder
 
               Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
@@ -1250,7 +1732,9 @@ Panel {
 
                     PlainText {
                       text: "󰋊"
-                      color: root.rootDisk ? root.severityStroke(root.rootDisk.percent, -1) : root.accentColor
+                      color: root.psiIo.level > 0
+                        ? root.psiColor(root.psiIo.level)
+                        : (root.rootDisk ? root.severityStroke(root.rootDisk.percent, -1) : root.accentColor)
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
                     }
@@ -1293,12 +1777,15 @@ Panel {
 
                 PlainText {
                   width: parent.width
-                  text: root.rootDisk
-                    ? strings.t("storage.free").arg(Model.formatBytes(root.rootDisk.availBytes, Commons.I18n.formatNumber))
-                    : "—"
-                  color: root.dimFg
+                  text: root.psiIo.level > 0
+                    ? strings.t("psi.stall").arg(Commons.I18n.formatNumber(root.psiIo.someAvg10, 0))
+                    : (root.rootDisk
+                        ? strings.t("storage.free").arg(Model.formatBytes(root.rootDisk.availBytes, Commons.I18n.formatNumber))
+                        : "—")
+                  color: root.psiIo.level > 0 ? root.psiColor(root.psiIo.level) : root.dimFg
                   font.family: root.monoFont
                   font.pixelSize: Style.font.caption
+                  font.bold: root.psiIo.level > 0
                   elide: Text.ElideRight
                 }
               }
@@ -1337,7 +1824,95 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(4)
 
-              // CPU scale mode toggle (Total vs Per-Core)
+              // Search filter toggle (/)
+              Rectangle {
+                id: filterTogglePill
+                width: Style.space(22)
+                height: Style.space(20)
+                radius: Style.cornerRadius
+                readonly property bool lit: root.procFilterOpen || root.procFilterText !== ""
+                color: lit
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.20)
+                  : (filterToggleMouse.containsMouse ? root.hoverBg : root.subtleBg)
+                border.width: 1
+                border.color: lit
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
+                  : root.cardBorder
+
+                PlainText {
+                  anchors.centerIn: parent
+                  text: "󰍉"
+                  color: filterTogglePill.lit ? root.fg : root.dimFg
+                  font.family: root.monoFont
+                  font.pixelSize: Style.font.caption
+                }
+
+                MouseArea {
+                  id: filterToggleMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    if (root.procFilterOpen && root.procFilterText === "") {
+                      root.procFilterOpen = false
+                    } else {
+                      root.procFilterOpen = true
+                      Qt.callLater(function() { procFilterInput.forceActiveFocus() })
+                    }
+                  }
+                }
+
+                PanelToolTip {
+                  visible: filterToggleMouse.containsMouse
+                  text: strings.t("processes.filterTip")
+                  fontFamily: root.monoFont
+                }
+              }
+
+              // App grouping toggle (Grp vs PID, hotkey G)
+              Rectangle {
+                id: groupPill
+                width: groupLbl.implicitWidth + Style.space(10)
+                height: Style.space(20)
+                radius: Style.cornerRadius
+                color: root.processGroupByName
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.14)
+                  : (groupMouse.containsMouse ? root.hoverBg : root.subtleBg)
+                border.width: 1
+                border.color: root.processGroupByName
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.36)
+                  : root.cardBorder
+
+                PlainText {
+                  id: groupLbl
+                  anchors.centerIn: parent
+                  text: root.processGroupByName
+                    ? strings.t("processes.groupOn")
+                    : strings.t("processes.groupOff")
+                  color: (root.processGroupByName || groupMouse.containsMouse) ? root.fg : root.dimFg
+                  font.family: root.monoFont
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+
+                MouseArea {
+                  id: groupMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.toggleProcessGrouping()
+                }
+
+                PanelToolTip {
+                  visible: groupMouse.containsMouse
+                  text: root.processGroupByName
+                    ? strings.t("processes.groupOnTip")
+                    : strings.t("processes.groupOffTip")
+                  fontFamily: root.monoFont
+                }
+              }
+
+              // CPU scale mode toggle (Tot vs Core, hotkey P)
               Rectangle {
                 id: cpuModePill
                 width: cpuModeLbl.implicitWidth + Style.space(10)
@@ -1387,7 +1962,7 @@ Panel {
                   required property var modelData
                   readonly property bool active: root.procSort === modelData.id
 
-                  width: sortLbl.implicitWidth + Style.space(12)
+                  width: sortLbl.implicitWidth + Style.space(10)
                   height: Style.space(20)
                   radius: Style.cornerRadius
                   color: active
@@ -1419,6 +1994,61 @@ Panel {
                       if (root.procSort === "cpu" && !root.procCpuReady) root.refreshProcesses()
                     }
                   }
+                }
+              }
+            }
+          }
+
+          // Collapsible inline '/' process filter bar (hidden when not filtering)
+          Item {
+            visible: root.procFilterOpen
+            width: parent.width
+            height: Style.space(26)
+
+            TextField {
+              id: procFilterInput
+              anchors.fill: parent
+              foreground: root.fg
+              accent: root.accentColor
+              font.family: root.monoFont
+              font.pixelSize: Style.font.caption
+              verticalPadding: Style.space(3)
+              trailingPadding: Style.space(24)
+              placeholderText: strings.t("processes.filterPlaceholder")
+              text: root.procFilterText
+              onTextEdited: {
+                root.procFilterText = text
+                root.recomputeProcesses()
+              }
+              Keys.onEscapePressed: {
+                root.procFilterText = ""
+                root.procFilterOpen = false
+                root.recomputeProcesses()
+                keyCatcher.forceActiveFocus()
+              }
+              Keys.onReturnPressed: keyCatcher.forceActiveFocus()
+            }
+
+            PlainText {
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: "󰅖"
+              color: clearFilterMouse.containsMouse ? root.fg : root.dimFg
+              font.family: root.monoFont
+              font.pixelSize: Style.font.caption
+
+              MouseArea {
+                id: clearFilterMouse
+                anchors.fill: parent
+                anchors.margins: -4
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                  root.procFilterText = ""
+                  root.procFilterOpen = false
+                  root.recomputeProcesses()
+                  keyCatcher.forceActiveFocus()
                 }
               }
             }
@@ -1473,7 +2103,9 @@ Panel {
 
           PlainText {
             visible: root.processes.length === 0
-            text: strings.t("processes.empty")
+            text: root.procFilterText !== ""
+              ? strings.t("processes.noMatches").arg(root.procFilterText)
+              : strings.t("processes.empty")
             color: root.dimFg
             font.family: root.monoFont
             font.pixelSize: Style.font.bodySmall
@@ -1490,120 +2122,258 @@ Panel {
               delegate: Rectangle {
                 id: procRow
                 required property var modelData
+                readonly property bool expanded: root.selectedProcId === modelData.rowId
+                readonly property bool multiProc: modelData.count > 1
+                readonly property bool confirmingThis: !multiProc && root.confirmSignalPid === modelData.pid && root.confirmSignalKind !== ""
                 readonly property real shareFrac: root.procSort === "mem"
                   ? Math.max(0, Math.min(1, modelData.memPercent / 100))
                   : Math.max(0, Math.min(1, Math.max(0, modelData.cpuTotal) / 100))
 
                 width: parent.width
-                height: Style.space(28)
+                implicitHeight: procRowCol.implicitHeight
                 radius: Style.cornerRadius
-                color: procHover.containsMouse ? root.hoverBg : root.subtleBg
+                color: expanded
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.08)
+                  : (procHeaderMouse.containsMouse ? root.hoverBg : root.subtleBg)
                 border.width: 1
-                border.color: root.cardBorder
+                border.color: expanded
+                  ? Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.40)
+                  : root.cardBorder
                 clip: true
 
                 Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
-                // Proportional intensity fill (honest 0–100% of total CPU or system RAM)
-                Rectangle {
-                  anchors.left: parent.left
-                  anchors.top: parent.top
-                  anchors.bottom: parent.bottom
-                  width: Math.round(parent.width * procRow.shareFrac)
-                  color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.14)
+                Column {
+                  id: procRowCol
+                  width: parent.width
 
-                  Behavior on width { NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic } }
-                }
+                  // Main clickable metric row
+                  Item {
+                    width: parent.width
+                    height: Style.space(28)
 
-                Item {
-                  anchors.fill: parent
-                  anchors.leftMargin: Style.space(8)
-                  anchors.rightMargin: Style.space(8)
+                    // Proportional intensity fill (honest 0–100% of total CPU or system RAM)
+                    Rectangle {
+                      anchors.left: parent.left
+                      anchors.top: parent.top
+                      anchors.bottom: parent.bottom
+                      width: Math.round(parent.width * procRow.shareFrac)
+                      color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.14)
 
-                  PlainText {
-                    id: procName
-                    anchors.left: parent.left
-                    anchors.right: procStats.left
-                    anchors.rightMargin: Style.space(8)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: procRow.modelData.name
-                    color: root.fg
-                    font.family: root.monoFont
-                    font.pixelSize: Style.font.bodySmall
-                    font.bold: true
-                    elide: Text.ElideRight
+                      Behavior on width { NumberAnimation { duration: Style.duration(200); easing.type: Easing.OutCubic } }
+                    }
+
+                    Item {
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(8)
+                      anchors.rightMargin: Style.space(8)
+
+                      Row {
+                        anchors.left: parent.left
+                        anchors.right: procStats.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(5)
+
+                        PlainText {
+                          text: procRow.modelData.name
+                          color: root.fg
+                          font.family: root.monoFont
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                          elide: Text.ElideRight
+                          width: Math.min(implicitWidth, Math.max(24, parent.width - (countPill.visible ? countPill.width + Style.space(6) : 0)))
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        PlainText {
+                          id: countPill
+                          visible: procRow.multiProc
+                          text: strings.t("processes.countBadge").arg(Commons.I18n.formatNumber(procRow.modelData.count))
+                          color: root.dimFg
+                          font.family: root.monoFont
+                          font.pixelSize: Style.font.caption
+                          anchors.verticalCenter: parent.verticalCenter
+                        }
+                      }
+
+                      Row {
+                        id: procStats
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: Style.space(8)
+
+                        PlainText {
+                          text: procRow.modelData.cpu >= 0
+                            ? Commons.I18n.formatNumber(procRow.modelData.cpu, 1) + "%"
+                            : "—"
+                          color: (root.procSort === "cpu" && procRow.modelData.cpuTotal >= 0)
+                            ? root.severityText(procRow.modelData.cpuTotal, -1)
+                            : root.dimFg
+                          font.family: root.monoFont
+                          font.pixelSize: Style.font.caption
+                          font.bold: root.procSort === "cpu"
+                          horizontalAlignment: Text.AlignRight
+                          width: Style.space(52)
+                        }
+
+                        PlainText {
+                          text: Model.formatBytes(procRow.modelData.memBytes, Commons.I18n.formatNumber)
+                          color: root.procSort === "mem" ? root.fg : root.dimFg
+                          font.family: root.monoFont
+                          font.pixelSize: Style.font.caption
+                          font.bold: root.procSort === "mem"
+                          horizontalAlignment: Text.AlignRight
+                          width: Style.space(52)
+                        }
+
+                        PlainText {
+                          text: Commons.I18n.formatNumber(procRow.modelData.memPercent, 1) + "%"
+                          color: root.procSort === "mem" ? root.severityText(procRow.modelData.memPercent, -1) : root.dimFg
+                          font.family: root.monoFont
+                          font.pixelSize: Style.font.caption
+                          font.bold: root.procSort === "mem"
+                          horizontalAlignment: Text.AlignRight
+                          width: Style.space(38)
+                        }
+                      }
+                    }
+
+                    MouseArea {
+                      id: procHeaderMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.clearSignalConfirm()
+                        root.selectedProcId = procRow.expanded ? "" : procRow.modelData.rowId
+                      }
+                    }
+
+                    PanelToolTip {
+                      visible: procHeaderMouse.containsMouse && !procRow.expanded
+                      fontFamily: root.monoFont
+                      text: {
+                        const m = procRow.modelData
+                        const memB = Model.formatBytes(m.memBytes, Commons.I18n.formatNumber)
+                        const memP = Commons.I18n.formatNumber(m.memPercent, 1)
+                        if (m.count > 1) {
+                          if (m.cpuTotal >= 0) {
+                            return strings.t("processes.tooltipGroup")
+                              .arg(m.name)
+                              .arg(Commons.I18n.formatNumber(m.count))
+                              .arg(Commons.I18n.formatNumber(m.cpuTotal, 1))
+                              .arg(Commons.I18n.formatNumber(m.cpuPerCore, 1))
+                              .arg(memB)
+                              .arg(memP)
+                          }
+                          return strings.t("processes.tooltipGroupNoCpu")
+                            .arg(m.name)
+                            .arg(Commons.I18n.formatNumber(m.count))
+                            .arg(memB)
+                            .arg(memP)
+                        }
+                        if (m.cpuTotal >= 0) {
+                          return strings.t("processes.tooltip")
+                            .arg(m.name)
+                            .arg(String(m.pid))
+                            .arg(Commons.I18n.formatNumber(m.cpuTotal, 1))
+                            .arg(Commons.I18n.formatNumber(m.cpuPerCore, 1))
+                            .arg(memB)
+                            .arg(memP)
+                        }
+                        return strings.t("processes.tooltipNoCpu")
+                          .arg(m.name)
+                          .arg(String(m.pid))
+                          .arg(memB)
+                          .arg(memP)
+                      }
+                    }
                   }
 
-                  Row {
-                    id: procStats
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: Style.space(8)
+                  // Progressive-disclosure inline action drawer (only when row is clicked)
+                  Item {
+                    visible: procRow.expanded
+                    width: parent.width
+                    height: Style.space(26)
 
-                    PlainText {
-                      text: procRow.modelData.cpu >= 0
-                        ? Commons.I18n.formatNumber(procRow.modelData.cpu, 1) + "%"
-                        : "—"
-                      color: (root.procSort === "cpu" && procRow.modelData.cpuTotal >= 0)
-                        ? root.severityText(procRow.modelData.cpuTotal, -1)
-                        : root.dimFg
-                      font.family: root.monoFont
-                      font.pixelSize: Style.font.caption
-                      font.bold: root.procSort === "cpu"
-                      horizontalAlignment: Text.AlignRight
-                      width: Style.space(52)
+                    Rectangle {
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      height: 1
+                      color: root.cardBorder
                     }
 
                     PlainText {
-                      text: Model.formatBytes(procRow.modelData.memBytes, Commons.I18n.formatNumber)
-                      color: root.procSort === "mem" ? root.fg : root.dimFg
+                      anchors.left: parent.left
+                      anchors.leftMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      text: procRow.multiProc
+                        ? strings.t("processes.actionGroupCount").arg(Commons.I18n.formatNumber(procRow.modelData.count))
+                        : strings.t("processes.actionPid").arg(String(procRow.modelData.pid))
+                      color: root.dimFg
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
-                      font.bold: root.procSort === "mem"
-                      horizontalAlignment: Text.AlignRight
-                      width: Style.space(52)
                     }
 
-                    PlainText {
-                      text: Commons.I18n.formatNumber(procRow.modelData.memPercent, 1) + "%"
-                      color: root.procSort === "mem" ? root.severityText(procRow.modelData.memPercent, -1) : root.dimFg
-                      font.family: root.monoFont
-                      font.pixelSize: Style.font.caption
-                      font.bold: root.procSort === "mem"
-                      horizontalAlignment: Text.AlignRight
-                      width: Style.space(38)
-                    }
-                  }
-                }
+                    Row {
+                      anchors.right: parent.right
+                      anchors.rightMargin: Style.space(8)
+                      anchors.verticalCenter: parent.verticalCenter
+                      spacing: Style.space(4)
 
-                MouseArea {
-                  id: procHover
-                  anchors.fill: parent
-                  hoverEnabled: true
-                  acceptedButtons: Qt.NoButton
-                }
+                      // Group mode: Inspect individual PIDs
+                      InlineActionChip {
+                        visible: procRow.multiProc
+                        label: strings.t("processes.actionInspect")
+                        accent: root.accentColor
+                        onClicked: root.inspectGroupPids(procRow.modelData.name)
+                      }
 
-                PanelToolTip {
-                  visible: procHover.containsMouse
-                  fontFamily: root.monoFont
-                  text: {
-                    const m = procRow.modelData
-                    const memB = Model.formatBytes(m.memBytes, Commons.I18n.formatNumber)
-                    const memP = Commons.I18n.formatNumber(m.memPercent, 1)
-                    if (m.cpuTotal >= 0) {
-                      return strings.t("processes.tooltip")
-                        .arg(m.name)
-                        .arg(String(m.pid))
-                        .arg(Commons.I18n.formatNumber(m.cpuTotal, 1))
-                        .arg(Commons.I18n.formatNumber(m.cpuPerCore, 1))
-                        .arg(memB)
-                        .arg(memP)
+                      // Copy PID(s)
+                      InlineActionChip {
+                        visible: root.hw.hasWlCopy && !procRow.confirmingThis
+                        label: root.copiedRowId === procRow.modelData.rowId
+                          ? strings.t("processes.actionCopied")
+                          : (procRow.multiProc ? strings.t("processes.actionCopyPids") : strings.t("processes.actionCopyPid"))
+                        accent: root.copiedRowId === procRow.modelData.rowId ? root.accentColor : root.dimFg
+                        onClicked: root.copyTextToClipboard(procRow.modelData.pids.join(" "), procRow.modelData.rowId)
+                      }
+
+                      // Single PID: Safe 2-step TERM & KILL
+                      InlineActionChip {
+                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
+                        label: strings.t("processes.actionTerm")
+                        accent: root.warnColor
+                        onClicked: root.armSignalConfirm(procRow.modelData.pid, "TERM")
+                      }
+
+                      InlineActionChip {
+                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
+                        label: strings.t("processes.actionKill")
+                        accent: root.urgentColor
+                        onClicked: root.armSignalConfirm(procRow.modelData.pid, "KILL")
+                      }
+
+                      // 2-step confirmation state
+                      InlineActionChip {
+                        visible: procRow.confirmingThis
+                        label: root.confirmSignalKind === "KILL"
+                          ? strings.t("processes.actionConfirmKill")
+                          : strings.t("processes.actionConfirmTerm")
+                        accent: root.urgentColor
+                        strong: true
+                        onClicked: root.armSignalConfirm(procRow.modelData.pid, root.confirmSignalKind)
+                      }
+
+                      InlineActionChip {
+                        visible: procRow.confirmingThis
+                        label: strings.t("processes.actionCancel")
+                        accent: root.dimFg
+                        onClicked: root.clearSignalConfirm()
+                      }
                     }
-                    return strings.t("processes.tooltipNoCpu")
-                      .arg(m.name)
-                      .arg(String(m.pid))
-                      .arg(memB)
-                      .arg(memP)
                   }
                 }
               }
@@ -1661,6 +2431,105 @@ Panel {
           visible: root.activeTab === 2
           width: parent.width
           spacing: Style.space(8)
+
+          // Live Disk I/O throughput card (from /proc/diskstats — zero forks!)
+          Rectangle {
+            visible: root.diskIoReady || root.diskReadHistory.length > 0
+            width: parent.width
+            implicitHeight: diskIoCol.implicitHeight + Style.space(14)
+            radius: Style.cornerRadius
+            color: root.subtleBg
+            border.width: 1
+            border.color: root.cardBorder
+
+            Column {
+              id: diskIoCol
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.top: parent.top
+              anchors.margins: Style.space(7)
+              spacing: Style.space(4)
+
+              Item {
+                width: parent.width
+                implicitHeight: Math.max(diskIoLeft.implicitHeight, diskIoRight.implicitHeight)
+
+                Row {
+                  id: diskIoLeft
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(5)
+
+                  PlainText {
+                    text: "󰋊"
+                    color: root.psiIo.level > 0 ? root.psiColor(root.psiIo.level) : root.accentColor
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  PlainText {
+                    text: strings.t("metric.diskIo")
+                    color: root.fg
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    font.letterSpacing: 0.8
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+
+                  PsiBadge {
+                    visible: root.psiIo.level > 0
+                    psi: root.psiIo
+                    resourceLabel: strings.t("metric.diskIo")
+                    anchors.verticalCenter: parent.verticalCenter
+                  }
+                }
+
+                Row {
+                  id: diskIoRight
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(10)
+
+                  PlainText {
+                    text: strings.t("diskIo.read").arg(Model.formatRate(
+                      diskIoSpark.hovering ? diskIoSpark.hoveredValue : root.diskReadRate,
+                      Commons.I18n.formatNumber
+                    ))
+                    color: root.fg
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  PlainText {
+                    text: strings.t("diskIo.write").arg(Model.formatRate(
+                      diskIoSpark.hovering && diskIoSpark.hoveredSecondaryValue >= 0
+                        ? diskIoSpark.hoveredSecondaryValue : root.diskWriteRate,
+                      Commons.I18n.formatNumber
+                    ))
+                    color: root.dimFg
+                    font.family: root.monoFont
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+
+              Sparkline {
+                id: diskIoSpark
+                width: parent.width
+                height: Style.space(18)
+                history: root.diskReadHistory
+                secondaryHistory: root.diskWriteHistory
+                autoScale: true
+                autoScaleFloor: 65536
+                lineColor: root.psiIo.level >= 2 ? root.urgentColor : root.accentColor
+                secondaryColor: root.fg
+                guideColor: root.fg
+              }
+            }
+          }
 
           Item {
             width: parent.width
@@ -1839,6 +2708,82 @@ Panel {
   }
 
   // --- Reusable inline components ------------------------------------------
+  component PsiBadge: Rectangle {
+    id: badge
+    required property var psi
+    required property string resourceLabel
+    readonly property color tint: root.psiColor(psi.level)
+
+    width: badgeLbl.implicitWidth + Style.space(8)
+    height: Style.space(16)
+    radius: Math.max(2, Style.cornerRadius - 1)
+    color: Qt.rgba(tint.r, tint.g, tint.b, 0.16)
+    border.width: 1
+    border.color: Qt.rgba(tint.r, tint.g, tint.b, 0.45)
+
+    PlainText {
+      id: badgeLbl
+      anchors.centerIn: parent
+      text: strings.t("psi.stall").arg(Commons.I18n.formatNumber(badge.psi.someAvg10, 0))
+      color: badge.tint
+      font.family: root.monoFont
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+
+    MouseArea {
+      id: badgeHover
+      anchors.fill: parent
+      hoverEnabled: true
+      acceptedButtons: Qt.NoButton
+    }
+
+    PanelToolTip {
+      visible: badgeHover.containsMouse
+      text: strings.t("psi.stallTip")
+        .arg(Commons.I18n.formatNumber(badge.psi.someAvg10, 1))
+        .arg(badge.resourceLabel)
+      fontFamily: root.monoFont
+    }
+  }
+
+  component InlineActionChip: Rectangle {
+    id: chip
+    required property string label
+    property color accent: root.dimFg
+    property bool strong: false
+    signal clicked()
+
+    width: chipLbl.implicitWidth + Style.space(10)
+    height: Style.space(18)
+    radius: Math.max(2, Style.cornerRadius - 1)
+    color: strong
+      ? Qt.rgba(accent.r, accent.g, accent.b, 0.24)
+      : (chipMouse.containsMouse ? Qt.rgba(accent.r, accent.g, accent.b, 0.18) : root.subtleBg)
+    border.width: 1
+    border.color: (strong || chipMouse.containsMouse)
+      ? Qt.rgba(accent.r, accent.g, accent.b, 0.55)
+      : root.cardBorder
+
+    PlainText {
+      id: chipLbl
+      anchors.centerIn: parent
+      text: chip.label
+      color: (chip.strong || chipMouse.containsMouse) ? chip.accent : root.fg
+      font.family: root.monoFont
+      font.pixelSize: Style.font.caption
+      font.bold: true
+    }
+
+    MouseArea {
+      id: chipMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: chip.clicked()
+    }
+  }
+
   component TelemetryCard: Rectangle {
     id: card
     required property string iconGlyph
