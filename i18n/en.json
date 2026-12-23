@@ -73,7 +73,7 @@
   "processes.actionConfirmTerm": "Confirm TERM",
   "processes.actionConfirmKill": "Confirm KILL",
   "processes.actionCancel": "Cancel",
-  "processes.actionDenied": "Permission denied",
+  "processes.actionDenied": "Signal not sent",
   "processes.empty": "Sampling live processes…",
   "processes.noMatches": "No processes match \"%1\"",
   "processes.openBtop": "Open full monitor in btop",

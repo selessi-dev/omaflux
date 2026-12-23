@@ -55,7 +55,7 @@ Panel {
   property bool procFilterOpen: false
   property string procFilterText: ""
   property string selectedProcId: ""
-  property int confirmSignalPid: -1
+  property string confirmSignalId: ""
   property string confirmSignalKind: "" // "TERM" | "KILL"
   property bool paused: false
   property bool probed: false
@@ -204,6 +204,7 @@ Panel {
 
   readonly property string probePath: decodeURIComponent(Qt.resolvedUrl("probe.sh").toString().replace(/^file:\/\//, ""))
   readonly property string procSamplePath: decodeURIComponent(Qt.resolvedUrl("proc-sample.sh").toString().replace(/^file:\/\//, ""))
+  readonly property string signalPath: decodeURIComponent(Qt.resolvedUrl("signal-process.py").toString().replace(/^file:\/\//, ""))
 
   // --- Helpers -------------------------------------------------------------
   function severityStroke(percent, tempC) {
@@ -274,29 +275,25 @@ Panel {
   }
 
   function clearSignalConfirm() {
-    confirmSignalPid = -1
+    confirmSignalId = ""
     confirmSignalKind = ""
     signalConfirmTimer.stop()
   }
 
-  function armSignalConfirm(pid, kind) {
-    if (!Model.isSafeUserPid(pid)) return
-    if (confirmSignalPid === pid && confirmSignalKind === kind) {
-      executeProcessSignal(pid, kind)
+  function armSignalConfirm(row, kind) {
+    if (row.count !== 1 || !Model.isSafeUserPid(row.pid) || row.rowId !== selectedProcId) return
+    if (kind !== "TERM" && kind !== "KILL") return
+    if (confirmSignalId === row.rowId && confirmSignalKind === kind) {
       clearSignalConfirm()
+      if (signalProc.running) return
+      signalProc.targetId = row.rowId
+      signalProc.command = ["/usr/bin/python3", "-I", signalPath, row.rowId, kind]
+      signalProc.running = true
       return
     }
-    confirmSignalPid = pid
+    confirmSignalId = row.rowId
     confirmSignalKind = kind
     signalConfirmTimer.restart()
-  }
-
-  function executeProcessSignal(pid, kind) {
-    if (!Model.isSafeUserPid(pid)) return
-    const sig = kind === "KILL" ? "-KILL" : "-TERM"
-    if (signalProc.running) return
-    signalProc.command = ["kill", sig, String(pid)]
-    signalProc.running = true
   }
 
   function copyTextToClipboard(text, rowId) {
@@ -643,8 +640,10 @@ Panel {
 
   Process {
     id: signalProc
+    property string targetId: ""
     onExited: function(exitCode) {
-      if (exitCode !== 0 && root.selectedProcId !== "") {
+      if (root.selectedProcId !== targetId) return
+      if (exitCode !== 0) {
         root.signalErrorRowId = root.selectedProcId
         signalErrorTimer.restart()
       } else {
@@ -2150,7 +2149,7 @@ Panel {
                 required property var modelData
                 readonly property bool expanded: root.selectedProcId === modelData.rowId
                 readonly property bool multiProc: modelData.count > 1
-                readonly property bool confirmingThis: !multiProc && root.confirmSignalPid === modelData.pid && root.confirmSignalKind !== ""
+                readonly property bool confirmingThis: !multiProc && root.confirmSignalId === modelData.rowId && root.confirmSignalKind !== ""
                 readonly property real shareFrac: root.procSort === "mem"
                   ? Math.max(0, Math.min(1, modelData.memPercent / 100))
                   : Math.max(0, Math.min(1, Math.max(0, modelData.cpuTotal) / 100))
@@ -2374,14 +2373,14 @@ Panel {
                         visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
                         label: strings.t("processes.actionTerm")
                         accent: root.warnColor
-                        onClicked: root.armSignalConfirm(procRow.modelData.pid, "TERM")
+                        onClicked: root.armSignalConfirm(procRow.modelData, "TERM")
                       }
 
                       InlineActionChip {
                         visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
                         label: strings.t("processes.actionKill")
                         accent: root.urgentColor
-                        onClicked: root.armSignalConfirm(procRow.modelData.pid, "KILL")
+                        onClicked: root.armSignalConfirm(procRow.modelData, "KILL")
                       }
 
                       // 2-step confirmation state
@@ -2392,7 +2391,7 @@ Panel {
                           : strings.t("processes.actionConfirmTerm")
                         accent: root.urgentColor
                         strong: true
-                        onClicked: root.armSignalConfirm(procRow.modelData.pid, root.confirmSignalKind)
+                        onClicked: root.armSignalConfirm(procRow.modelData, root.confirmSignalKind)
                       }
 
                       InlineActionChip {

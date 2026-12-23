@@ -546,6 +546,7 @@ function computeProcessDeltas(prevSnap, currSnap, opts) {
     }
 
     rawItems.push({
+      key: cur.key,
       pid: cur.pid,
       name: cur.name,
       dProc: dProc,
@@ -561,7 +562,7 @@ function computeProcessDeltas(prevSnap, currSnap, opts) {
       var existing = groups[it.name]
       if (!existing) {
         existing = {
-          rowId: "grp:" + it.name,
+          rowId: it.key,
           pid: it.pid,
           pids: [it.pid],
           count: 1,
@@ -573,6 +574,7 @@ function computeProcessDeltas(prevSnap, currSnap, opts) {
         groups[it.name] = existing
         rows.push(existing)
       } else {
+        existing.rowId = "grp:" + it.name
         existing.count += 1
         existing.pids.push(it.pid)
         existing.dProc += it.dProc
@@ -601,7 +603,7 @@ function computeProcessDeltas(prevSnap, currSnap, opts) {
       var memPctRaw = memTotalBytes > 0 ? clamp((p.memBytes * 100) / memTotalBytes, 0, 100) : 0
 
       rows.push({
-        rowId: "pid:" + p.pid,
+        rowId: p.key,
         pid: p.pid,
         pids: [p.pid],
         count: 1,

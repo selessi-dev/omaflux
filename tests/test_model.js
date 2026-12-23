@@ -165,6 +165,17 @@ test("process delta protects against PID reuse via starttime", () => {
   assert.equal(res.processes[0].cpu, 0);
 });
 
+test("a reused PID cannot inherit selection or confirmation, even under the same app name", () => {
+  const snapshot = start => Model.parseProcSnapshot("TOTAL\t10000\n4242\t" + start + "\t10\t100\tapp");
+  for (const groupByName of [false, true]) {
+    const row = start => Model.computeProcessDeltas(null, snapshot(start), {
+      sort: "mem", groupByName
+    }).processes[0];
+    assert.equal(row("100").rowId, "4242:100");
+    assert.notEqual(row("100").rowId, row("999").rowId);
+  }
+});
+
 test("RAM sort returns immediately on baseline snapshot while CPU sort waits for delta", () => {
   const snap1 = Model.parseProcSnapshot([
     "TOTAL\t50000",

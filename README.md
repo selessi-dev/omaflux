@@ -22,7 +22,7 @@ OmaFlux is a native Omarchy 4.6+ bar widget and keyboard-driven telemetry panel 
 - **Interactive Process Control Without Clutter:**
   - **True Live Interval CPU Deltas:** Computes real-time CPU usage from `/proc/stat` and `/proc/<pid>/stat` (keyed by `pid:starttime` to guard against PID reuse), avoiding `ps`'s stale lifetime-average `%CPU`. Toggle anytime between **Tot** (0–100% of total CPU, aligned with Overview) and **Core** (`top`/`htop` per-core scale).
   - **App Grouping (`G`):** Automatically rolls up multi-process apps (`brave ×14`, `node ×5`, `pipewire ×2`) into one clean row with combined CPU and RAM — click **Inspect PIDs** on any group to drill straight into its filtered individual PIDs.
-  - **Live `/` Filter & Safe 2-Step Actions:** Press `/` to filter live processes by name or PID. Click any single-PID row to reveal inline **Copy PID**, **TERM**, and **KILL** actions protected by a 2-step confirmation (strictly user-owned PIDs, zero `sudo`).
+  - **Live `/` Filter & Safe 2-Step Actions:** Press `/` to filter live processes by name or PID. Click any single-PID row to reveal inline **Copy PID**, **TERM**, and **KILL** actions protected by a 2-step confirmation (user-owned processes only).
 - **Live Disk I/O & Linux PSI Pressure Alerts:** Reads `/proc/diskstats` (physical whole disks only — no partition or device-mapper double-counting) for live dual-series Read/Write sparklines on the Storage tab, and reads `/proc/pressure/{cpu,memory,io}` in-process to surface subtle **STALL** alerts only when the kernel actually experiences contention.
 - **One-Click Telemetry Snapshot (`Y`):** Press `Y` or click the header copy button to copy a clean plaintext hardware + telemetry + top-processes summary straight to your Wayland clipboard (`wl-copy`) for bug reports or AI troubleshooting.
 - **Multi-Vendor GPU Telemetry:** Automatic sysfs/hwmon detection for AMD and Intel GPUs (utilization, VRAM progress bar, edge & hotspot temperature, power draw, fan RPM), with automatic `nvidia-smi` support for NVIDIA and hybrid-GPU laptops.
@@ -50,7 +50,8 @@ omarchy plugin remove selessi.omaflux
 
 ## Dependencies & Permissions
 
-- **Runtime:** Omarchy 4.6+ (`omarchy` CLI + Quickshell) and standard Linux utilities (`bash`, `awk`, `df`, `getconf`, `nproc`, `kill`).
+- **Runtime:** Omarchy 4.6+ (`omarchy` CLI + Quickshell) and standard Linux utilities (`bash`, `awk`, `df`, `getconf`, `nproc`).
+- **TERM and KILL:** Python 3.9+ at `/usr/bin/python3` with Linux pidfd support.
 - **Optional:**
   - `wl-copy` (`wl-clipboard`) for one-click telemetry snapshot and PID copy actions.
   - `lspci` (`pciutils`) for friendly GPU marketing names when sysfs `product_name` is absent.
@@ -119,6 +120,7 @@ omarchy-shell selessi.omaflux copySnapshot
 - `Model.js`: Pure telemetry parsers, per-core & live process delta engines, PSI stall classification, whole-disk I/O rate calculation, snapshot formatting, and markup-safe tooltip sanitization.
 - `probe.sh`: One-time CPU, thermal hwmon, page size, clipboard, and AMD/Intel/NVIDIA GPU sensor discovery.
 - `proc-sample.sh`: Single-invocation race-safe `awk` snapshot of `/proc/stat`, `/proc/meminfo`, and `/proc/<pid>/stat` (~8ms).
+- `signal-process.py` checks the sampled start time and process owner after opening a pidfd. It sends TERM or KILL only through that descriptor.
 - `i18n/en.json`: Localizable strings catalog loaded via `Commons.Translations`.
 - `tests/test_model.js`: Automated unit, UI-safety, i18n, and live kernel telemetry smoke test suite.
 
@@ -130,6 +132,7 @@ cd omaflux
 
 # Run unit, UI-safety, and live telemetry smoke tests
 node tests/test_model.js
+/usr/bin/python3 tests/test_signal.py
 
 # Validate plugin manifest and layout
 omarchy plugin validate .
