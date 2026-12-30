@@ -51,7 +51,7 @@ omarchy plugin remove selessi.omaflux
 ## Dependencies & Permissions
 
 - **Runtime:** Omarchy 4.6+ (`omarchy` CLI + Quickshell) and standard Linux utilities (`bash`, `awk`, `df`, `getconf`, `nproc`).
-- **TERM and KILL:** Python 3.9+ at `/usr/bin/python3` with Linux pidfd support.
+- **TERM and KILL:** Python 3.9+ at `/usr/bin/python3` with Linux 5.3+ `pidfd` support.
 - **Optional:**
   - `wl-copy` (`wl-clipboard`) for one-click telemetry snapshot and PID copy actions.
   - `lspci` (`pciutils`) for friendly GPU marketing names when sysfs `product_name` is absent.
@@ -115,7 +115,7 @@ omarchy-shell selessi.omaflux copySnapshot
 
 - `manifest.json`: Omarchy plugin manifest (`selessi.omaflux`) and inline settings schema.
 - `Panel.qml`: Bar button (`BarIconButton`), lazy `KeyboardPanel`, `FileView` kernel telemetry readers (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev`, `/proc/diskstats`, `/proc/pressure/*`, `/sys/class/hwmon`), and Overview / Processes / Storage tabs.
-- `Sparkline.qml`: GPU-accelerated `QtQuick.Shapes` (`CurveRenderer`) sparkline with hover scrubbing.
+- `Sparkline.qml`: Lightweight `QtQuick.Shapes` vector sparkline with hover scrubbing (works smoothly on older GPUs and software rendering).
 - `PlainText.qml`: `Text.PlainText` wrapper preventing rich-text interpretation of untrusted system strings.
 - `Model.js`: Pure telemetry parsers, per-core & live process delta engines, PSI stall classification, whole-disk I/O rate calculation, snapshot formatting, and markup-safe tooltip sanitization.
 - `probe.sh`: One-time CPU, thermal hwmon, page size, clipboard, and AMD/Intel/NVIDIA GPU sensor discovery.

@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Shapes
 import qs.Commons as Commons
 
-// GPU-accelerated vector sparkline using QtQuick.Shapes (CurveRenderer).
+// Vector sparkline using QtQuick.Shapes (lightweight GeometryRenderer).
 // Static guide hairlines, smooth gradient area fill, and hover scrubbing.
 Item {
   id: root
@@ -60,7 +60,7 @@ Item {
   }
 
   function buildLinePoints(series) {
-    if (!series || series.length < 2 || width <= 0 || height <= 0) return []
+    if (!visible || !series || series.length < 2 || width <= 0 || height <= 0) return []
     const n = series.length
     const pts = new Array(n)
     for (let i = 0; i < n; i++) {
@@ -70,7 +70,7 @@ Item {
   }
 
   function buildFillPoints(series) {
-    if (!series || series.length < 2 || width <= 0 || height <= 0) return []
+    if (!visible || !series || series.length < 2 || width <= 0 || height <= 0) return []
     const n = series.length
     const pts = new Array(n + 2)
     const bottomY = height - 1
@@ -116,7 +116,6 @@ Item {
   Shape {
     anchors.fill: parent
     visible: root.primaryPoints.length >= 2
-    preferredRendererType: Shape.CurveRenderer
 
     // Area fill beneath primary sparkline.
     ShapePath {

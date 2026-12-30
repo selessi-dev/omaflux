@@ -13,8 +13,13 @@ trim() {
 
 # --- CPU model, thread count & OS page size ---
 cpu_model=""
-cpu_threads=$(nproc 2>/dev/null || echo 0)
-page_size=$(getconf PAGESIZE 2>/dev/null || echo 4096)
+cpu_threads=$(nproc 2>/dev/null || true)
+if [[ -z "$cpu_threads" || "$cpu_threads" -le 0 ]] 2>/dev/null && [[ -r /proc/cpuinfo ]]; then
+  cpu_threads=$(awk '/^processor[ \t]*:/ { c++ } END { print c + 0 }' /proc/cpuinfo 2>/dev/null || echo 1)
+fi
+[[ -z "$cpu_threads" || "$cpu_threads" -le 0 ]] 2>/dev/null && cpu_threads=1
+
+page_size=$(getconf PAGESIZE 2>/dev/null || getconf PAGE_SIZE 2>/dev/null || echo 4096)
 if [[ -r /proc/cpuinfo ]]; then
   while IFS=':' read -r k v; do
     case "$k" in
@@ -28,8 +33,12 @@ if [[ -r /proc/cpuinfo ]]; then
     esac
   done < /proc/cpuinfo
 fi
+if [[ -z "$cpu_model" && -r /proc/device-tree/model ]]; then
+  cpu_model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null || true)
+  cpu_model=$(trim "$cpu_model")
+fi
 if [[ -z "$cpu_model" ]] && command -v lscpu >/dev/null 2>&1; then
-  cpu_model=$(lscpu 2>/dev/null | awk -F':' '/^Model name:/ { sub(/^[ \t]+/, "", $2); print $2; exit }' || true)
+  cpu_model=$(LC_ALL=C lscpu 2>/dev/null | awk -F':' '/^Model name:/ { sub(/^[ \t]+/, "", $2); print $2; exit }' || true)
   cpu_model=$(trim "$cpu_model")
 fi
 # Shorten verbose marketing noise while keeping model recognizable.
@@ -65,9 +74,18 @@ find_hwmon_temp() {
         fi
       done
     fi
-    if [[ -z "$want_label" && -r "$path/temp1_input" ]]; then
-      printf '%s' "$path/temp1_input"
-      return 0
+    if [[ -z "$want_label" ]]; then
+      if [[ -r "$path/temp1_input" ]]; then
+        printf '%s' "$path/temp1_input"
+        return 0
+      fi
+      local tf
+      for tf in "$path"/temp*_input; do
+        if [[ -r "$tf" ]]; then
+          printf '%s' "$tf"
+          return 0
+        fi
+      done
     fi
   done
   return 1
@@ -101,7 +119,7 @@ if [[ -z "$cpu_temp_path" ]]; then
     [[ -r "$tz/type" && -r "$tz/temp" ]] || continue
     read -r tz_type < "$tz/type" || continue
     case "$tz_type" in
-      x86_pkg_temp|cpu-thermal|acpitz)
+      x86_pkg_temp|cpu-thermal|cpu_thermal|soc-thermal|soc_thermal|bcm2835_thermal|TCPU|acpitz)
         cpu_temp_path="$tz/temp"
         break
         ;;
@@ -122,9 +140,11 @@ gpu_fan_path=""
 has_nvidia_smi=0
 nv_model=""
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nv_model=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 || true)
-  nv_model=$(trim "$nv_model")
-  [[ -n "$nv_model" ]] && has_nvidia_smi=1
+  if nv_out=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null); then
+    nv_model="${nv_out%%$'\n'*}"
+    nv_model=$(trim "$nv_model")
+    [[ -n "$nv_model" ]] && has_nvidia_smi=1
+  fi
 fi
 
 for card_dir in /sys/class/drm/card[0-9] /sys/class/drm/card[0-9][0-9]; do
@@ -219,6 +239,8 @@ has_btop=0
 command -v btop >/dev/null 2>&1 && has_btop=1
 has_wl_copy=0
 command -v wl-copy >/dev/null 2>&1 && has_wl_copy=1
+has_psi=0
+[[ -r /proc/pressure/cpu || -r /proc/pressure/memory || -r /proc/pressure/io ]] && has_psi=1
 
 printf 'cpuModel\t%s\n' "$cpu_model"
 printf 'cpuThreads\t%s\n' "$cpu_threads"
@@ -236,3 +258,4 @@ printf 'gpuFanPath\t%s\n' "$gpu_fan_path"
 printf 'hasNvidiaSmi\t%s\n' "$has_nvidia_smi"
 printf 'hasBtop\t%s\n' "$has_btop"
 printf 'hasWlCopy\t%s\n' "$has_wl_copy"
+printf 'hasPsi\t%s\n' "$has_psi"

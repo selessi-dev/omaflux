@@ -40,7 +40,9 @@ Panel {
   readonly property string tempUnit: String(setting("tempUnit", "C")).toUpperCase() === "F" ? "F" : "C"
   readonly property int alertTempC: Math.max(60, Math.min(105, Number(setting("alertTempC", 85)) || 85))
   readonly property string processCpuMode: String(setting("processCpuMode", "total")) === "per-core" ? "per-core" : "total"
-  readonly property bool processGroupByName: Boolean(setting("processGroupByName", true))
+  readonly property bool configuredGroupByName: Boolean(setting("processGroupByName", true))
+  property int sessionGroupOverride: -1 // -1 = use setting, 0 = PID, 1 = Grp
+  readonly property bool processGroupByName: sessionGroupOverride >= 0 ? (sessionGroupOverride === 1) : configuredGroupByName
   readonly property bool showPerCore: Boolean(setting("showPerCore", false))
 
   readonly property bool barActive: barDisplay !== "icon"
@@ -82,11 +84,13 @@ Panel {
     gpuFanPath: "",
     hasNvidiaSmi: false,
     hasBtop: false,
-    hasWlCopy: false
+    hasWlCopy: false,
+    hasPsi: false
   })
   readonly property bool hasGpu: hw.gpuVendor !== "none"
     && (hw.gpuBusyPath !== "" || hw.gpuTempPath !== "" || hw.hasNvidiaSmi)
   readonly property bool useNvidiaSmi: hw.gpuVendor === "nvidia" && hw.gpuBusyPath === "" && hw.hasNvidiaSmi
+  readonly property bool hasGpuUsage: hw.gpuBusyPath !== "" || useNvidiaSmi
 
   // --- Live metric state ---------------------------------------------------
   property int cpuUsage: 0
@@ -159,14 +163,21 @@ Panel {
   readonly property int gpuVramPercent: (gpuVramUsedBytes >= 0 && gpuVramTotalBytes > 0)
     ? Model.clampPct((gpuVramUsedBytes * 100) / gpuVramTotalBytes) : -1
 
-  readonly property bool isAlerting:
-    (root.opened || root.barActive) && (
-      (cpuTemp >= alertTempC)
-      || (gpuTemp >= alertTempC)
-      || (cpuReady && cpuUsage >= 95)
-      || (memTotalBytes > 0 && memoryUsage >= 95)
-      || (psiMem.level === 2)
-    )
+  readonly property bool isAlerting: {
+    if (root.opened) {
+      return (cpuTemp >= alertTempC)
+        || (gpuTemp >= alertTempC)
+        || (cpuReady && cpuUsage >= 95)
+        || (memTotalBytes > 0 && memoryUsage >= 95)
+        || (psiMem.level === 2)
+    }
+    if (!root.barActive) return false
+    const cpuAlert = barDisplay !== "net" && cpuReady && cpuUsage >= 95
+    const memAlert = barDisplay === "cpu-mem" && memTotalBytes > 0 && memoryUsage >= 95
+    const cpuTempAlert = hw.cpuTempPath !== "" && cpuTemp >= alertTempC
+    const gpuTempAlert = (hw.gpuTempPath !== "" || (barDisplay === "cpu-gpu" && useNvidiaSmi)) && gpuTemp >= alertTempC
+    return cpuAlert || memAlert || cpuTempAlert || gpuTempAlert
+  }
 
   readonly property string barLabel: {
     if (barDisplay === "icon" || button.vertical) return ""
@@ -227,6 +238,20 @@ Panel {
     return dimFg
   }
 
+  function tempColor(tempC, offsetC, normalColor) {
+    const lvl = Model.tempSeverityLevel(tempC, root.alertTempC, offsetC !== undefined ? offsetC : 0)
+    if (lvl === 2) return urgentColor
+    if (lvl === 1) return warnColor
+    return normalColor !== undefined ? normalColor : fg
+  }
+
+  function vramColor(percent) {
+    const lvl = Model.vramSeverityLevel(percent)
+    if (lvl === 2) return urgentColor
+    if (lvl === 1) return warnColor
+    return accentColor
+  }
+
   function persistSetting(patch) {
     root.settings = Object.assign({}, root.settings, patch)
     if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
@@ -236,7 +261,7 @@ Panel {
 
   function cycleBarDisplay() {
     const modes = ["icon", "cpu", "cpu-mem"]
-    if (hasGpu) modes.push("cpu-gpu")
+    if (hasGpuUsage) modes.push("cpu-gpu")
     if (hw.cpuTempPath !== "") modes.push("cpu-temp")
     modes.push("net")
     const idx = modes.indexOf(barDisplay)
@@ -250,7 +275,7 @@ Panel {
   }
 
   function cycleRefreshRate() {
-    const rates = [1, 2, 5]
+    const rates = [1, 2, 5, 10]
     const idx = rates.indexOf(refreshIntervalSec)
     const next = rates[(idx + 1) % rates.length]
     sessionIntervalSec = next
@@ -266,12 +291,17 @@ Panel {
   function toggleProcessGrouping() {
     selectedProcId = ""
     clearSignalConfirm()
-    persistSetting({ processGroupByName: !processGroupByName })
+    const next = !processGroupByName
+    sessionGroupOverride = -1
+    persistSetting({ processGroupByName: next })
     recomputeProcesses()
   }
 
   function togglePerCore() {
-    persistSetting({ showPerCore: !showPerCore })
+    const next = !showPerCore
+    if (next) prevCpuCores = []
+    persistSetting({ showPerCore: next })
+    if (next && opened) statFile.reload()
   }
 
   function clearSignalConfirm() {
@@ -353,7 +383,8 @@ Panel {
   function inspectGroupPids(appName) {
     selectedProcId = ""
     clearSignalConfirm()
-    persistSetting({ processGroupByName: false })
+    // Session-local drill-down: do not overwrite the user's saved processGroupByName setting.
+    sessionGroupOverride = 0
     procFilterOpen = true
     procFilterText = appName
     recomputeProcesses()
@@ -413,9 +444,11 @@ Panel {
     loadFile.reload()
     uptimeFile.reload()
     netFile.reload()
-    psiCpuFile.reload()
-    psiMemFile.reload()
-    psiIoFile.reload()
+    if (hw.hasPsi) {
+      psiCpuFile.reload()
+      psiMemFile.reload()
+      psiIoFile.reload()
+    }
     if (hw.cpuTempPath !== "") cpuTempFile.reload()
     if (hw.gpuBusyPath !== "") gpuBusyFile.reload()
     if (hw.gpuVramUsedPath !== "") gpuVramUsedFile.reload()
@@ -449,7 +482,7 @@ Panel {
       uptimeFile.reload()
       memFile.reload()
       diskStatsFile.reload()
-      psiIoFile.reload()
+      if (hw.hasPsi) psiIoFile.reload()
     }
   }
 
@@ -572,7 +605,7 @@ Panel {
   Process {
     id: diskProc
     command: [
-      "df", "-B1",
+      "df", "-l", "-B1",
       "-x", "tmpfs", "-x", "devtmpfs", "-x", "squashfs",
       "-x", "overlay", "-x", "efivarfs", "-x", "proc", "-x", "sysfs",
       "-x", "ramfs", "-x", "nsfs", "-x", "autofs",
@@ -672,7 +705,7 @@ Panel {
         root.cpuReady = true
         if (root.opened) root.cpuHistory = Model.appendHistory(root.cpuHistory, r.percent)
       }
-      if (root.opened) {
+      if (root.opened && root.showPerCore) {
         const c = Model.parseCpuCores(raw, root.prevCpuCores)
         if (c.valid) {
           root.prevCpuCores = c.state
@@ -770,7 +803,7 @@ Panel {
 
   FileView {
     id: psiCpuFile
-    path: root.opened ? "/proc/pressure/cpu" : ""
+    path: (root.opened && root.hw.hasPsi) ? "/proc/pressure/cpu" : ""
     watchChanges: false
     printErrors: false
     onLoaded: root.psiCpu = Model.parsePsi(text())
@@ -778,7 +811,7 @@ Panel {
 
   FileView {
     id: psiMemFile
-    path: root.opened ? "/proc/pressure/memory" : ""
+    path: (root.opened && root.hw.hasPsi) ? "/proc/pressure/memory" : ""
     watchChanges: false
     printErrors: false
     onLoaded: root.psiMem = Model.parsePsi(text())
@@ -786,7 +819,7 @@ Panel {
 
   FileView {
     id: psiIoFile
-    path: root.opened ? "/proc/pressure/io" : ""
+    path: (root.opened && root.hw.hasPsi) ? "/proc/pressure/io" : ""
     watchChanges: false
     printErrors: false
     onLoaded: root.psiIo = Model.parsePsi(text())
@@ -1281,7 +1314,7 @@ Panel {
                   // Clickable thread count pill -> toggles per-core heatstrip (E)
                   Rectangle {
                     id: coreChip
-                    visible: root.hw.cpuThreads > 0
+                    visible: root.hw.cpuThreads > 1
                     width: coreChipLbl.implicitWidth + Style.space(8)
                     height: Style.space(16)
                     radius: Math.max(2, Style.cornerRadius - 1)
@@ -1328,6 +1361,7 @@ Panel {
                     font.family: root.monoFont
                     font.pixelSize: Style.font.caption
                     elide: Text.ElideRight
+                    width: Math.max(0, cpuLeftRow.width - (coreChip.visible ? coreChip.width + Style.space(52) : Style.space(46)))
                     anchors.verticalCenter: parent.verticalCenter
                   }
 
@@ -1389,13 +1423,13 @@ Panel {
                   spacing: root.cpuCores.length > 24 ? 1 : 2
 
                   Repeater {
-                    model: root.cpuCores
+                    model: root.cpuCores.length
 
                     delegate: Item {
                       id: coreBar
                       required property int index
-                      required property var modelData
-                      readonly property int pct: Math.max(0, Math.min(100, Number(modelData) || 0))
+                      readonly property int pct: (index >= 0 && index < root.cpuCores.length)
+                        ? Math.max(0, Math.min(100, Number(root.cpuCores[index]) || 0)) : 0
 
                       width: Math.max(2, (coreStrip.width - coreStrip.spacing * Math.max(0, root.cpuCores.length - 1)) / Math.max(1, root.cpuCores.length))
                       height: parent.height
@@ -1438,7 +1472,7 @@ Panel {
             }
           }
 
-          // --- GPU Card (with VRAM bar + Power/Fan telemetry) ---
+          // --- GPU Card (decoupled load vs thermal colors + dedicated labeled VRAM row) ---
           Rectangle {
             visible: root.hasGpu
             width: parent.width
@@ -1463,18 +1497,24 @@ Panel {
                 Row {
                   id: gpuLeft
                   anchors.left: parent.left
+                  anchors.right: gpuRight.left
+                  anchors.rightMargin: Style.space(6)
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(6)
 
                   PlainText {
+                    id: gpuIconLbl
                     text: "󰢮"
-                    color: root.severityStroke(Math.max(0, root.gpuUsage), root.gpuTemp)
+                    color: Model.tempSeverityLevel(root.gpuTemp, root.alertTempC, 0) > 0
+                      ? root.tempColor(root.gpuTemp, 0)
+                      : root.accentColor
                     font.family: root.monoFont
                     font.pixelSize: Style.font.body
                     anchors.verticalCenter: parent.verticalCenter
                   }
 
                   PlainText {
+                    id: gpuTitleLbl
                     text: strings.t("metric.gpu")
                     color: root.fg
                     font.family: root.monoFont
@@ -1492,6 +1532,8 @@ Panel {
                     color: root.dimFg
                     font.family: root.monoFont
                     font.pixelSize: Style.font.caption
+                    elide: Text.ElideRight
+                    width: Math.max(0, gpuLeft.width - gpuIconLbl.implicitWidth - gpuTitleLbl.implicitWidth - Style.space(12))
                     anchors.verticalCenter: parent.verticalCenter
                   }
                 }
@@ -1506,7 +1548,7 @@ Panel {
                     text: gpuSpark.hovering
                       ? Commons.I18n.formatNumber(Math.round(gpuSpark.hoveredValue)) + "%"
                       : (root.gpuUsage >= 0 ? Commons.I18n.formatNumber(root.gpuUsage) + "%" : "—")
-                    color: gpuSpark.hovering ? root.accentColor : root.severityText(Math.max(0, root.gpuUsage), root.gpuTemp)
+                    color: gpuSpark.hovering ? root.accentColor : root.fg
                     font.family: root.monoFont
                     font.pixelSize: Style.font.subtitle
                     font.bold: true
@@ -1516,7 +1558,7 @@ Panel {
                   PlainText {
                     visible: root.gpuTemp >= 0
                     text: Model.formatTemp(root.gpuTemp, root.tempUnit, Commons.I18n.formatNumber)
-                    color: root.severityText(0, root.gpuTemp)
+                    color: root.tempColor(root.gpuTemp, 0)
                     font.family: root.monoFont
                     font.pixelSize: Style.font.caption
                     font.bold: true
@@ -1531,22 +1573,34 @@ Panel {
                 width: parent.width
                 height: Style.space(26)
                 history: root.gpuHistory
-                lineColor: root.severityStroke(Math.max(0, root.gpuUsage), root.gpuTemp)
+                lineColor: root.accentColor
                 guideColor: root.fg
               }
 
-              // VRAM progress bar + Hotspot / Power / Fan strip
+              // Dedicated, clearly labeled VRAM progress bar (never visually confused with temperature)
               Item {
-                visible: root.gpuVramPercent >= 0 || root.gpuPowerW >= 0 || root.gpuFanRpm >= 0 || root.gpuHotspot >= 0
+                visible: root.gpuVramPercent >= 0
                 width: parent.width
-                implicitHeight: Math.max(vramBarWrap.height, gpuExtras.implicitHeight)
+                implicitHeight: Math.max(vramTitleLbl.implicitHeight, vramPctLbl.implicitHeight, Style.space(10))
+
+                PlainText {
+                  id: vramTitleLbl
+                  anchors.left: parent.left
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("gpu.vramLabel")
+                  color: root.dimFg
+                  font.family: root.monoFont
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 0.6
+                }
 
                 Item {
                   id: vramBarWrap
-                  visible: root.gpuVramPercent >= 0
-                  anchors.left: parent.left
-                  anchors.right: gpuExtras.visible ? gpuExtras.left : parent.right
-                  anchors.rightMargin: gpuExtras.visible ? Style.space(8) : 0
+                  anchors.left: vramTitleLbl.right
+                  anchors.leftMargin: Style.space(6)
+                  anchors.right: vramPctLbl.left
+                  anchors.rightMargin: Style.space(6)
                   anchors.verticalCenter: parent.verticalCenter
                   height: Style.space(4)
 
@@ -1561,15 +1615,50 @@ Panel {
                       width: root.gpuVramPercent > 0
                         ? Math.max(height, parent.width * root.gpuVramPercent / 100)
                         : 0
-                      color: root.severityStroke(root.gpuVramPercent, -1)
+                      color: root.vramColor(root.gpuVramPercent)
                       Behavior on width { NumberAnimation { duration: Style.duration(220); easing.type: Easing.OutCubic } }
                     }
                   }
                 }
 
+                PlainText {
+                  id: vramPctLbl
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: Commons.I18n.formatNumber(root.gpuVramPercent) + "%"
+                  color: Model.vramSeverityLevel(root.gpuVramPercent) > 0
+                    ? root.vramColor(root.gpuVramPercent)
+                    : root.dimFg
+                  font.family: root.monoFont
+                  font.pixelSize: Style.font.caption
+                  font.bold: Model.vramSeverityLevel(root.gpuVramPercent) > 0
+                }
+
+                MouseArea {
+                  id: vramHover
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  acceptedButtons: Qt.NoButton
+                }
+
+                PanelToolTip {
+                  visible: vramHover.containsMouse && root.gpuVramTotalBytes > 0
+                  text: strings.t("gpu.vramTip")
+                    .arg(Model.formatBytes(root.gpuVramUsedBytes, Commons.I18n.formatNumber))
+                    .arg(Model.formatBytes(root.gpuVramTotalBytes, Commons.I18n.formatNumber))
+                    .arg(Commons.I18n.formatNumber(root.gpuVramPercent))
+                  fontFamily: root.monoFont
+                }
+              }
+
+              // Separate thermal / power / fan metadata strip
+              Item {
+                visible: root.gpuPowerW >= 0 || root.gpuFanRpm >= 0 || root.gpuHotspot >= 0
+                width: parent.width
+                implicitHeight: gpuExtras.implicitHeight
+
                 Row {
                   id: gpuExtras
-                  visible: root.gpuPowerW >= 0 || root.gpuFanRpm >= 0 || root.gpuHotspot >= 0
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
                   spacing: Style.space(8)
@@ -1577,9 +1666,10 @@ Panel {
                   PlainText {
                     visible: root.gpuHotspot >= 0
                     text: strings.t("gpu.hotspot").arg(Model.formatTemp(root.gpuHotspot, root.tempUnit, Commons.I18n.formatNumber))
-                    color: root.gpuHotspot >= root.alertTempC + 7 ? root.warnColor : root.dimFg
+                    color: root.tempColor(root.gpuHotspot, 15, root.dimFg)
                     font.family: root.monoFont
                     font.pixelSize: Style.font.caption
+                    font.bold: Model.tempSeverityLevel(root.gpuHotspot, root.alertTempC, 15) > 0
                   }
 
                   PlainText {
@@ -1632,20 +1722,25 @@ Panel {
 
           // --- Bottom Split: Network I/O + Root Storage Quick Bar ---
           Row {
+            id: bottomSplitRow
             width: parent.width
             spacing: Style.space(8)
+            readonly property real splitHeight: Math.max(netMiniCol.implicitHeight, diskMiniCol.implicitHeight) + Style.space(16)
 
             // Network mini-card
             Rectangle {
               width: (parent.width - parent.spacing) * 0.56
-              implicitHeight: Style.space(64)
+              implicitHeight: bottomSplitRow.splitHeight
               radius: Style.cornerRadius
               color: root.subtleBg
               border.width: 1
               border.color: root.cardBorder
 
               Column {
-                anchors.fill: parent
+                id: netMiniCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
                 anchors.margins: Style.space(8)
                 spacing: Style.space(4)
 
@@ -1656,16 +1751,19 @@ Panel {
                   Row {
                     id: netTitle
                     anchors.left: parent.left
+                    anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     spacing: Style.space(4)
 
                     PlainText {
+                      id: netIconLbl
                       text: "󰓢"
                       color: root.accentColor
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
                     }
                     PlainText {
+                      id: netMetricLbl
                       text: strings.t("metric.net")
                       color: root.fg
                       font.family: root.monoFont
@@ -1679,6 +1777,8 @@ Panel {
                       color: root.dimFg
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                      width: Math.max(0, netTitle.width - netIconLbl.implicitWidth - netMetricLbl.implicitWidth - Style.space(8))
                     }
                   }
                 }
@@ -1730,7 +1830,7 @@ Panel {
             // Root disk quick card (click opens Storage tab; shows PSI I/O stall if active)
             Rectangle {
               width: (parent.width - parent.spacing) * 0.44
-              implicitHeight: Style.space(64)
+              implicitHeight: bottomSplitRow.splitHeight
               radius: Style.cornerRadius
               color: diskQuickMouse.containsMouse ? root.hoverBg : root.subtleBg
               border.width: 1
@@ -1741,7 +1841,10 @@ Panel {
               Behavior on color { ColorAnimation { duration: Style.duration(80) } }
 
               Column {
-                anchors.fill: parent
+                id: diskMiniCol
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
                 anchors.margins: Style.space(8)
                 spacing: Style.space(6)
 
@@ -2052,6 +2155,15 @@ Panel {
                 keyCatcher.forceActiveFocus()
               }
               Keys.onReturnPressed: keyCatcher.forceActiveFocus()
+
+              Connections {
+                target: root
+                function onProcFilterTextChanged() {
+                  if (procFilterInput.text !== root.procFilterText) {
+                    procFilterInput.text = root.procFilterText
+                  }
+                }
+              }
             }
 
             PlainText {
@@ -2142,17 +2254,20 @@ Panel {
             spacing: Style.space(4)
 
             Repeater {
-              model: root.processes
+              model: root.processes.length
 
               delegate: Rectangle {
                 id: procRow
-                required property var modelData
-                readonly property bool expanded: root.selectedProcId === modelData.rowId
-                readonly property bool multiProc: modelData.count > 1
-                readonly property bool confirmingThis: !multiProc && root.confirmSignalId === modelData.rowId && root.confirmSignalKind !== ""
+                required property int index
+                readonly property var procData: (index >= 0 && index < root.processes.length)
+                  ? root.processes[index]
+                  : ({ rowId: "", pid: 0, pids: [], count: 0, grouped: false, name: "", cpu: -1, cpuTotal: -1, cpuPerCore: -1, memBytes: 0, memPercent: 0 })
+                readonly property bool expanded: procData.rowId !== "" && root.selectedProcId === procData.rowId
+                readonly property bool multiProc: procData.count > 1
+                readonly property bool confirmingThis: !multiProc && procData.rowId !== "" && root.confirmSignalId === procData.rowId && root.confirmSignalKind !== ""
                 readonly property real shareFrac: root.procSort === "mem"
-                  ? Math.max(0, Math.min(1, modelData.memPercent / 100))
-                  : Math.max(0, Math.min(1, Math.max(0, modelData.cpuTotal) / 100))
+                  ? Math.max(0, Math.min(1, procData.memPercent / 100))
+                  : Math.max(0, Math.min(1, Math.max(0, procData.cpuTotal) / 100))
 
                 width: parent.width
                 implicitHeight: procRowCol.implicitHeight
@@ -2201,7 +2316,7 @@ Panel {
                         spacing: Style.space(5)
 
                         PlainText {
-                          text: procRow.modelData.name
+                          text: procRow.procData.name
                           color: root.fg
                           font.family: root.monoFont
                           font.pixelSize: Style.font.bodySmall
@@ -2214,7 +2329,7 @@ Panel {
                         PlainText {
                           id: countPill
                           visible: procRow.multiProc
-                          text: strings.t("processes.countBadge").arg(Commons.I18n.formatNumber(procRow.modelData.count))
+                          text: strings.t("processes.countBadge").arg(Commons.I18n.formatNumber(procRow.procData.count))
                           color: root.dimFg
                           font.family: root.monoFont
                           font.pixelSize: Style.font.caption
@@ -2229,11 +2344,11 @@ Panel {
                         spacing: Style.space(8)
 
                         PlainText {
-                          text: procRow.modelData.cpu >= 0
-                            ? Commons.I18n.formatNumber(procRow.modelData.cpu, 1) + "%"
+                          text: procRow.procData.cpu >= 0
+                            ? Commons.I18n.formatNumber(procRow.procData.cpu, 1) + "%"
                             : "—"
-                          color: (root.procSort === "cpu" && procRow.modelData.cpuTotal >= 0)
-                            ? root.severityText(procRow.modelData.cpuTotal, -1)
+                          color: (root.procSort === "cpu" && procRow.procData.cpuTotal >= 0)
+                            ? root.severityText(procRow.procData.cpuTotal, -1)
                             : root.dimFg
                           font.family: root.monoFont
                           font.pixelSize: Style.font.caption
@@ -2243,7 +2358,7 @@ Panel {
                         }
 
                         PlainText {
-                          text: Model.formatBytes(procRow.modelData.memBytes, Commons.I18n.formatNumber)
+                          text: Model.formatBytes(procRow.procData.memBytes, Commons.I18n.formatNumber)
                           color: root.procSort === "mem" ? root.fg : root.dimFg
                           font.family: root.monoFont
                           font.pixelSize: Style.font.caption
@@ -2253,8 +2368,8 @@ Panel {
                         }
 
                         PlainText {
-                          text: Commons.I18n.formatNumber(procRow.modelData.memPercent, 1) + "%"
-                          color: root.procSort === "mem" ? root.severityText(procRow.modelData.memPercent, -1) : root.dimFg
+                          text: Commons.I18n.formatNumber(procRow.procData.memPercent, 1) + "%"
+                          color: root.procSort === "mem" ? root.severityText(procRow.procData.memPercent, -1) : root.dimFg
                           font.family: root.monoFont
                           font.pixelSize: Style.font.caption
                           font.bold: root.procSort === "mem"
@@ -2271,7 +2386,7 @@ Panel {
                       cursorShape: Qt.PointingHandCursor
                       onClicked: {
                         root.clearSignalConfirm()
-                        root.selectedProcId = procRow.expanded ? "" : procRow.modelData.rowId
+                        root.selectedProcId = procRow.expanded ? "" : procRow.procData.rowId
                       }
                     }
 
@@ -2279,7 +2394,7 @@ Panel {
                       visible: procHeaderMouse.containsMouse && !procRow.expanded
                       fontFamily: root.monoFont
                       text: {
-                        const m = procRow.modelData
+                        const m = procRow.procData
                         const memB = Model.formatBytes(m.memBytes, Commons.I18n.formatNumber)
                         const memP = Commons.I18n.formatNumber(m.memPercent, 1)
                         if (m.count > 1) {
@@ -2334,12 +2449,12 @@ Panel {
                       anchors.left: parent.left
                       anchors.leftMargin: Style.space(8)
                       anchors.verticalCenter: parent.verticalCenter
-                      text: root.signalErrorRowId === procRow.modelData.rowId
+                      text: root.signalErrorRowId === procRow.procData.rowId
                         ? strings.t("processes.actionDenied")
                         : (procRow.multiProc
-                            ? strings.t("processes.actionGroupCount").arg(Commons.I18n.formatNumber(procRow.modelData.count))
-                            : strings.t("processes.actionPid").arg(String(procRow.modelData.pid)))
-                      color: root.signalErrorRowId === procRow.modelData.rowId ? root.urgentColor : root.dimFg
+                            ? strings.t("processes.actionGroupCount").arg(Commons.I18n.formatNumber(procRow.procData.count))
+                            : strings.t("processes.actionPid").arg(String(procRow.procData.pid)))
+                      color: root.signalErrorRowId === procRow.procData.rowId ? root.urgentColor : root.dimFg
                       font.family: root.monoFont
                       font.pixelSize: Style.font.caption
                     }
@@ -2355,32 +2470,32 @@ Panel {
                         visible: procRow.multiProc
                         label: strings.t("processes.actionInspect")
                         accent: root.accentColor
-                        onClicked: root.inspectGroupPids(procRow.modelData.name)
+                        onClicked: root.inspectGroupPids(procRow.procData.name)
                       }
 
                       // Copy PID(s)
                       InlineActionChip {
                         visible: root.hw.hasWlCopy && !procRow.confirmingThis
-                        label: root.copiedRowId === procRow.modelData.rowId
+                        label: root.copiedRowId === procRow.procData.rowId
                           ? strings.t("processes.actionCopied")
                           : (procRow.multiProc ? strings.t("processes.actionCopyPids") : strings.t("processes.actionCopyPid"))
-                        accent: root.copiedRowId === procRow.modelData.rowId ? root.accentColor : root.dimFg
-                        onClicked: root.copyTextToClipboard(procRow.modelData.pids.join(" "), procRow.modelData.rowId)
+                        accent: root.copiedRowId === procRow.procData.rowId ? root.accentColor : root.dimFg
+                        onClicked: root.copyTextToClipboard(procRow.procData.pids.join(" "), procRow.procData.rowId)
                       }
 
                       // Single PID: Safe 2-step TERM & KILL
                       InlineActionChip {
-                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
+                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.procData.pid)
                         label: strings.t("processes.actionTerm")
                         accent: root.warnColor
-                        onClicked: root.armSignalConfirm(procRow.modelData, "TERM")
+                        onClicked: root.armSignalConfirm(procRow.procData, "TERM")
                       }
 
                       InlineActionChip {
-                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.modelData.pid)
+                        visible: !procRow.multiProc && !procRow.confirmingThis && Model.isSafeUserPid(procRow.procData.pid)
                         label: strings.t("processes.actionKill")
                         accent: root.urgentColor
-                        onClicked: root.armSignalConfirm(procRow.modelData, "KILL")
+                        onClicked: root.armSignalConfirm(procRow.procData, "KILL")
                       }
 
                       // 2-step confirmation state
@@ -2391,7 +2506,7 @@ Panel {
                           : strings.t("processes.actionConfirmTerm")
                         accent: root.urgentColor
                         strong: true
-                        onClicked: root.armSignalConfirm(procRow.modelData, root.confirmSignalKind)
+                        onClicked: root.armSignalConfirm(procRow.procData, root.confirmSignalKind)
                       }
 
                       InlineActionChip {
@@ -2865,6 +2980,7 @@ Panel {
           spacing: Style.space(6)
 
           PlainText {
+            id: cardIconLbl
             text: card.iconGlyph
             color: card.sparkColor
             font.family: root.monoFont
@@ -2873,6 +2989,7 @@ Panel {
           }
 
           PlainText {
+            id: cardTitleLbl
             text: card.title
             color: root.fg
             font.family: root.monoFont
@@ -2889,7 +3006,7 @@ Panel {
             font.family: root.monoFont
             font.pixelSize: Style.font.caption
             elide: Text.ElideRight
-            width: Math.max(0, leftRow.width - Style.space(58))
+            width: Math.max(0, leftRow.width - cardIconLbl.implicitWidth - cardTitleLbl.implicitWidth - Style.space(12))
             anchors.verticalCenter: parent.verticalCenter
           }
         }

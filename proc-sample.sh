@@ -11,14 +11,14 @@ shopt -s nullglob
 exec awk -v self="$$" '
 BEGIN {
   if ((getline line < "/proc/stat") > 0) {
-    split(line, s, /[[:space:]]+/)
+    split(line, s, /[ \t]+/)
     printf "TOTAL\t%.0f\n", s[2] + s[3] + s[4] + s[5] + s[6] + s[7] + s[8] + s[9]
   }
   close("/proc/stat")
 
   while ((getline line < "/proc/meminfo") > 0) {
     if (line ~ /^MemTotal:/) {
-      split(line, m, /[[:space:]]+/)
+      split(line, m, /[ \t]+/)
       printf "MEMTOTAL\t%s\n", m[2]
       break
     }

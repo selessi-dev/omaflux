@@ -340,11 +340,43 @@ test("parseDisks deduplicates btrfs subvolumes and prefers /", () => {
   assert.equal(disks[1].mount, "/boot");
 });
 
-test("severityLevel honors configurable alertTempC", () => {
+test("severityLevel, tempSeverityLevel, and vramSeverityLevel decouple thermal vs VRAM thresholds", () => {
   assert.equal(Model.severityLevel(20, 69, 80), 0);
   assert.equal(Model.severityLevel(20, 70, 80), 1);
   assert.equal(Model.severityLevel(20, 80, 80), 2);
   assert.equal(Model.severityLevel(20, 80, 95), 0);
+
+  // Pure thermal severity with hotspot offset
+  assert.equal(Model.tempSeverityLevel(39, 85, 15), 0);
+  assert.equal(Model.tempSeverityLevel(90, 85, 15), 1);
+  assert.equal(Model.tempSeverityLevel(100, 85, 15), 2);
+
+  // VRAM severity: warn >= 90%, urgent >= 97%
+  assert.equal(Model.vramSeverityLevel(85), 0);
+  assert.equal(Model.vramSeverityLevel(92), 1);
+  assert.equal(Model.vramSeverityLevel(98), 2);
+});
+
+test("legacy fallbacks: parseMilliC rejects bogus >=150C, parseMemInfo uses Buffers+Cached, GB/s rates", () => {
+  assert.equal(Model.parseMilliC("54000"), 54);
+  assert.equal(Model.parseMilliC("255000"), -1);
+  assert.equal(Model.parseMilliC("150000"), -1);
+
+  const oldKernelMem = Model.parseMemInfo([
+    "MemTotal:        4000000 kB",
+    "MemFree:          500000 kB",
+    "Buffers:          500000 kB",
+    "Cached:          1000000 kB"
+  ].join("\n"));
+  assert.equal(oldKernelMem.valid, true);
+  assert.equal(oldKernelMem.percent, 50);
+
+  assert.equal(Model.formatRate(2.5 * 1024 * 1024 * 1024), "2.5 GB/s");
+  assert.equal(Model.formatCompactRate(2.5 * 1024 * 1024 * 1024), "2.5G");
+  assert.equal(Model.isVirtualIface("waydroid0"), true);
+  assert.equal(Model.isVirtualIface("lxdbr0"), true);
+  assert.equal(Model.parseProbe("hasPsi\t1\n").hasPsi, true);
+  assert.equal(Model.parseProbe("hasPsi\t0\n").hasPsi, false);
 });
 
 test("safeTooltip neutralizes HTML/XML markup and control characters", () => {

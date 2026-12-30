@@ -53,7 +53,8 @@ function parseProbe(raw) {
     gpuFanPath: "",
     hasNvidiaSmi: false,
     hasBtop: false,
-    hasWlCopy: false
+    hasWlCopy: false,
+    hasPsi: false
   }
   var lines = String(raw || "").split("\n")
   for (var i = 0; i < lines.length; i++) {
@@ -70,6 +71,7 @@ function parseProbe(raw) {
     } else if (key === "hasNvidiaSmi") out.hasNvidiaSmi = val === "1"
     else if (key === "hasBtop") out.hasBtop = val === "1"
     else if (key === "hasWlCopy") out.hasWlCopy = val === "1"
+    else if (key === "hasPsi") out.hasPsi = val === "1"
     else if (key in out) out[key] = cleanText(val, 160)
   }
   return out
@@ -179,6 +181,8 @@ function parseMemInfo(raw) {
   var totalKb = 0
   var availKb = -1
   var freeKb = 0
+  var buffersKb = 0
+  var cachedKb = 0
   var swapTotalKb = 0
   var swapFreeKb = 0
   var lines = String(raw || "").split("\n")
@@ -192,6 +196,8 @@ function parseMemInfo(raw) {
     if (k === "MemTotal") totalKb = v
     else if (k === "MemAvailable") availKb = v
     else if (k === "MemFree") freeKb = v
+    else if (k === "Buffers") buffersKb = v
+    else if (k === "Cached") cachedKb = v
     else if (k === "SwapTotal") swapTotalKb = v
     else if (k === "SwapFree") swapFreeKb = v
   }
@@ -201,7 +207,7 @@ function parseMemInfo(raw) {
       swapPercent: 0, swapUsedBytes: 0, swapTotalBytes: 0
     }
   }
-  var effectiveAvail = availKb >= 0 ? availKb : freeKb
+  var effectiveAvail = availKb >= 0 ? availKb : Math.min(totalKb, freeKb + buffersKb + cachedKb)
   var usedKb = Math.max(0, totalKb - effectiveAvail)
   var swapUsedKb = Math.max(0, swapTotalKb - swapFreeKb)
   return {
@@ -247,6 +253,13 @@ function isVirtualIface(name) {
     || name.indexOf("tun") === 0
     || name.indexOf("wg") === 0
     || name.indexOf("tailscale") === 0
+    || name.indexOf("lxc") === 0
+    || name.indexOf("lxd") === 0
+    || name.indexOf("incus") === 0
+    || name.indexOf("waydroid") === 0
+    || name.indexOf("zt") === 0
+    || name.indexOf("dummy") === 0
+    || name.indexOf("sit") === 0
 }
 
 function parseNetDev(raw, prevRx, prevTx, prevTs, nowTs) {
@@ -362,7 +375,7 @@ function parseDiskStats(raw, prevReadSec, prevWriteSec, prevTs, nowTs) {
 
 function parseMilliC(raw) {
   var n = Number(String(raw || "").trim())
-  if (!isFinite(n) || n <= 0) return -1
+  if (!isFinite(n) || n <= 0 || n >= 150000) return -1
   return Math.round(n / 1000)
 }
 
@@ -671,8 +684,11 @@ function formatRate(bytesPerSec, formatNumber) {
   var b = Number(bytesPerSec)
   if (!isFinite(b) || b < 0) return "—"
   var fmt = formatNumber || function(n, d) { return d > 0 ? n.toFixed(d) : String(Math.round(n)) }
-  if (b >= 1024 * 1024 * 100) return fmt(Math.round(b / (1024 * 1024)), 0) + " MB/s"
-  if (b >= 1024 * 1024) return fmt(b / (1024 * 1024), 1) + " MB/s"
+  var gib = 1024 * 1024 * 1024
+  var mib = 1024 * 1024
+  if (b >= gib) return fmt(b / gib, 1) + " GB/s"
+  if (b >= mib * 100) return fmt(Math.round(b / mib), 0) + " MB/s"
+  if (b >= mib) return fmt(b / mib, 1) + " MB/s"
   if (b >= 1024) return fmt(Math.round(b / 1024), 0) + " KB/s"
   return fmt(Math.round(b), 0) + " B/s"
 }
@@ -681,7 +697,9 @@ function formatCompactRate(bytesPerSec, formatNumber) {
   var b = Number(bytesPerSec)
   if (!isFinite(b) || b < 0) return "—"
   var fmt = formatNumber || function(n, d) { return d > 0 ? n.toFixed(d) : String(Math.round(n)) }
+  var gib = 1024 * 1024 * 1024
   var mib = 1024 * 1024
+  if (b >= gib) return fmt(b / gib, 1) + "G"
   if (b >= mib * 10) return fmt(Math.round(b / mib), 0) + "M"
   if (b >= mib) return fmt(b / mib, 1) + "M"
   if (b >= 1024) return fmt(Math.round(b / 1024), 0) + "K"
@@ -709,12 +727,29 @@ function formatUptime(seconds, t, formatNumber) {
   return t("uptime.mins").arg(fmt(Math.max(1, mins)))
 }
 
+function tempSeverityLevel(tempC, alertTempC, offsetC) {
+  var t = Number(tempC)
+  if (!isFinite(t) || t < 0) return 0
+  var baseAlert = (alertTempC !== undefined && isFinite(Number(alertTempC))) ? Number(alertTempC) : 85
+  var alert = baseAlert + (isFinite(Number(offsetC)) ? Number(offsetC) : 0)
+  var warn = Math.max(40, alert - 10)
+  if (t >= alert) return 2
+  if (t >= warn) return 1
+  return 0
+}
+
+function vramSeverityLevel(percent) {
+  var p = Number(percent)
+  if (!isFinite(p) || p < 0) return 0
+  if (p >= 97) return 2
+  if (p >= 90) return 1
+  return 0
+}
+
 function severityLevel(percent, tempC, alertTempC) {
-  var alert = (alertTempC !== undefined && isFinite(Number(alertTempC))) ? Number(alertTempC) : 85
-  var warnTemp = Math.max(40, alert - 10)
-  if (percent >= 90 || (tempC >= 0 && tempC >= alert)) return 2 // urgent
-  if (percent >= 75 || (tempC >= 0 && tempC >= warnTemp)) return 1 // warning
-  return 0 // normal
+  var tLvl = tempSeverityLevel(tempC, alertTempC, 0)
+  var pLvl = percent >= 90 ? 2 : (percent >= 75 ? 1 : 0)
+  return Math.max(pLvl, tLvl)
 }
 
 // Build a compact, paste-ready system telemetry snapshot for bug reports or AI chats.
