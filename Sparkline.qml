@@ -2,7 +2,8 @@ import QtQuick
 import QtQuick.Shapes
 import qs.Commons as Commons
 
-// Vector sparkline using QtQuick.Shapes (lightweight GeometryRenderer).
+// Anti-aliased vector sparkline using QtQuick.Shapes (CurveRenderer with
+// automatic fallback to GeometryRenderer on legacy/software backends).
 // Static guide hairlines, smooth gradient area fill, and hover scrubbing.
 Item {
   id: root
@@ -116,6 +117,7 @@ Item {
   Shape {
     anchors.fill: parent
     visible: root.primaryPoints.length >= 2
+    preferredRendererType: Shape.CurveRenderer
 
     // Area fill beneath primary sparkline.
     ShapePath {

@@ -115,7 +115,7 @@ omarchy-shell selessi.omaflux copySnapshot
 
 - `manifest.json`: Omarchy plugin manifest (`selessi.omaflux`) and inline settings schema.
 - `Panel.qml`: Bar button (`BarIconButton`), lazy `KeyboardPanel`, `FileView` kernel telemetry readers (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime`, `/proc/net/dev`, `/proc/diskstats`, `/proc/pressure/*`, `/sys/class/hwmon`), and Overview / Processes / Storage tabs.
-- `Sparkline.qml`: Lightweight `QtQuick.Shapes` vector sparkline with hover scrubbing (works smoothly on older GPUs and software rendering).
+- `Sparkline.qml`: Anti-aliased `QtQuick.Shapes` (`CurveRenderer` with automatic fallback on legacy/software backends) vector sparkline with hover scrubbing.
 - `PlainText.qml`: `Text.PlainText` wrapper preventing rich-text interpretation of untrusted system strings.
 - `Model.js`: Pure telemetry parsers, per-core & live process delta engines, PSI stall classification, whole-disk I/O rate calculation, snapshot formatting, and markup-safe tooltip sanitization.
 - `probe.sh`: One-time CPU, thermal hwmon, page size, clipboard, and AMD/Intel/NVIDIA GPU sensor discovery.
